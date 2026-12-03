@@ -18,7 +18,7 @@ import {
 } from "../db/queries";
 import {truncateDiff, extractScannablePaths} from "../lib/differ";
 import {asyncRoute} from "./asyncRoute";
-import {isLapsedSubscription} from "../lib/entitlement";
+import {manualScanBlockReason} from "../lib/entitlement";
 
 const router = express.Router();
 
@@ -73,9 +73,14 @@ router.post(
       return;
     }
 
-    if (isLapsedSubscription(org)) {
+    // Same gates as PR scans: no lapsed orgs, no private repos on the free plan.
+    const blocked = manualScanBlockReason(org, repoRow.is_private);
+    if (blocked) {
       res.status(402).json({
-        error: "Your subscription is inactive. Update your payment method to run sweeps.",
+        error:
+          blocked === "subscription_inactive"
+            ? "Your subscription is inactive. Update your payment method to run sweeps."
+            : "Private repositories need a paid plan to be swept.",
         upgradeUrl: `${process.env.PRODUCT_URL}/dashboard/billing`,
       });
       return;
