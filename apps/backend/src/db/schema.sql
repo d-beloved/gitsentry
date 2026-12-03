@@ -142,6 +142,14 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 ALTER TABLE app_settings ENABLE ROW LEVEL SECURITY;
 
+-- Idempotency keys for webhook deliveries and per-commit PR scans. Service role only.
+CREATE TABLE IF NOT EXISTS webhook_claims (
+  key         TEXT PRIMARY KEY,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_claims_created_at ON webhook_claims(created_at);
+ALTER TABLE webhook_claims ENABLE ROW LEVEL SECURITY;
+
 -- Migrations for existing deployments (no-ops on a fresh install)
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS affected_component    TEXT;

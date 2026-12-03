@@ -1,14 +1,12 @@
-import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postSkippedCheckRun, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
-import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName } from "../db/queries";
+import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postSkippedCheckRun, postIncompleteCheckRun, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
+import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
 import { parseDiffStats, truncateDiff, hasScannableContent } from "../lib/differ";
 import { isDependencyBot, isReleaseAutomationPR } from "../lib/botDetection";
 import { dispatchScan } from "../lib/queue";
+import { isLapsedSubscription } from "../lib/entitlement";
 
 // Starter: skip a synchronize re-scan below this many added lines if the last scan was clean.
 const STARTER_CLEAN_RESCAN_THRESHOLD = 25;
-
-// Paddle sets plan:"free" on lapse; status tells a lapsed payer from a free org.
-const LAPSED_SUBSCRIPTION_STATUSES = new Set(["canceled", "past_due", "payment_failed"]);
 
 // Early returns create no scan row, so resolve any required check here or the
 // PR waits forever. Gated on hasRequiredCheck so we never invent a check.
@@ -27,6 +25,24 @@ function releaseCheck(
       await postSkippedCheckRun(repoFullName, headSha, installationId, reason);
     } catch (err) {
       console.error(`[PR] postSkippedCheckRun(${reason}) failed:`, (err as Error).message);
+    }
+  })();
+}
+
+// A throw before the scan row exists would leave the required check pending forever.
+function failCheck(
+  repoFullName: string,
+  headSha: string,
+  installationId: number,
+  org: Awaited<ReturnType<typeof getOrgByInstallationId>> | undefined,
+): void {
+  void (async () => {
+    try {
+      const resolved = org === undefined ? await getOrgByInstallationId(installationId) : org;
+      if (!hasRequiredCheck(resolved)) return;
+      await postIncompleteCheckRun(repoFullName, headSha, installationId, false);
+    } catch (err) {
+      console.error("[PR] postIncompleteCheckRun failed:", (err as Error).message);
     }
   })();
 }
@@ -58,7 +74,9 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
     scanExistsForCommit(repo.full_name as string, prHead.sha as string),
   ]);
 
-  if (alreadyScanned) {
+  // The atomic claim closes the race where two deliveries both pass the read above.
+  const commitKey = `pr-commit:${repo.id}:${prHead.sha}`;
+  if (alreadyScanned || !(await claimWebhookKey(commitKey))) {
     console.log(`[PR] Skipping duplicate delivery for ${repo.full_name} commit ${prHead.sha}`);
     return;
   }
@@ -91,7 +109,7 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
   if (repo.private && (!org || org.plan === "free")) {
     // Lapsed orgs get an explicit skipped scan so nothing reads as clean, plus
     // a PR comment on open/reopen.
-    const lapsed = !!(org?.subscription_status && LAPSED_SUBSCRIPTION_STATUSES.has(org.subscription_status));
+    const lapsed = isLapsedSubscription(org);
     if (lapsed) {
       let skippedScanId: string | null = null;
       let skippedScanRepoId: string | null = null;
@@ -167,90 +185,97 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
   }
 
   let diff: string;
-  if (action === "synchronize") {
-    const beforeSha = payload.before as string | undefined;
-    if (beforeSha) {
-      try {
-        diff = await getIncrementalDiff(
-          repo.full_name as string,
-          beforeSha,
-          prHead.sha as string,
-          installationId,
-        );
-      } catch {
+  let scan: Awaited<ReturnType<typeof saveScan>>;
+  try {
+    if (action === "synchronize") {
+      const beforeSha = payload.before as string | undefined;
+      if (beforeSha) {
+        try {
+          diff = await getIncrementalDiff(
+            repo.full_name as string,
+            beforeSha,
+            prHead.sha as string,
+            installationId,
+          );
+        } catch {
+          diff = await getDiff(repo.full_name as string, pr.number as number, installationId);
+        }
+      } else {
         diff = await getDiff(repo.full_name as string, pr.number as number, installationId);
+      }
+
+      if (org?.plan === "starter") {
+        const {linesAdded} = parseDiffStats(diff);
+        if (linesAdded < STARTER_CLEAN_RESCAN_THRESHOLD) {
+          const lastScan = await getLastPRScanResult(
+            repo.full_name as string,
+            pr.number as number,
+          );
+          if (lastScan && lastScan.findingsCount === 0) {
+            console.log(
+              `[PR] Skipping small clean-PR update for ${repo.full_name}#${pr.number} — starter plan, ${linesAdded} lines added, last scan clean`,
+            );
+            (async () => {
+              try {
+                const repoId = await getRepoIdByFullName(repo.full_name as string);
+                const existing = repoId ? await getPreviousPRCommentId(repoId, pr.number as number) : null;
+                await postSyncSkipComment(
+                  repo.full_name as string,
+                  pr.number as number,
+                  linesAdded,
+                  installationId,
+                  existing?.commentId ?? null,
+                );
+              } catch (err) {
+                console.error("[PR] postSyncSkipComment failed:", (err as Error).message);
+              }
+            })();
+            return;
+          }
+        }
       }
     } else {
       diff = await getDiff(repo.full_name as string, pr.number as number, installationId);
     }
 
-    if (org?.plan === "starter") {
-      const {linesAdded} = parseDiffStats(diff);
-      if (linesAdded < STARTER_CLEAN_RESCAN_THRESHOLD) {
-        const lastScan = await getLastPRScanResult(
-          repo.full_name as string,
-          pr.number as number,
-        );
-        if (lastScan && lastScan.findingsCount === 0) {
-          console.log(
-            `[PR] Skipping small clean-PR update for ${repo.full_name}#${pr.number} — starter plan, ${linesAdded} lines added, last scan clean`,
-          );
-          (async () => {
-            try {
-              const repoId = await getRepoIdByFullName(repo.full_name as string);
-              const existing = repoId ? await getPreviousPRCommentId(repoId, pr.number as number) : null;
-              await postSyncSkipComment(
-                repo.full_name as string,
-                pr.number as number,
-                linesAdded,
-                installationId,
-                existing?.commentId ?? null,
-              );
-            } catch (err) {
-              console.error("[PR] postSyncSkipComment failed:", (err as Error).message);
-            }
-          })();
-          return;
-        }
-      }
+    if (!diff || diff.length < 10) {
+      releaseCheck(repo.full_name as string, prHead.sha as string, installationId, "no_scannable_changes", needsOrg ? org : undefined);
+      return;
     }
-  } else {
-    diff = await getDiff(repo.full_name as string, pr.number as number, installationId);
+
+    // Empty scanner input invites hallucinated findings.
+    if (!hasScannableContent(diff)) {
+      console.log(
+        `[PR] Skipping ${repo.full_name}#${pr.number} — no scannable code (dependency/generated-only diff)`,
+      );
+      releaseCheck(repo.full_name as string, prHead.sha as string, installationId, "no_scannable_changes", needsOrg ? org : undefined);
+      return;
+    }
+
+    const { filesChanged, linesAdded } = parseDiffStats(diff);
+
+    scan = await saveScan({
+      repoFullName: repo.full_name as string,
+      repoGithubId: repo.id as number,
+      repoOwner: {
+        githubId: repoOwner.id as number,
+        login: repoOwner.login as string,
+        avatarUrl: repoOwner.avatar_url as string | null,
+      },
+      installationId,
+      isPrivate: (repo.private as boolean) ?? false,
+      triggerType: "pull_request",
+      triggerRef: String(pr.number),
+      commitSha: prHead.sha as string,
+      author: prUser.login as string,
+      filesChanged,
+      linesAdded,
+    });
+  } catch (err) {
+    failCheck(repo.full_name as string, prHead.sha as string, installationId, needsOrg ? org : undefined);
+    await releaseWebhookKey(commitKey);
+    throw err;
   }
-
-  if (!diff || diff.length < 10) {
-    releaseCheck(repo.full_name as string, prHead.sha as string, installationId, "no_scannable_changes", needsOrg ? org : undefined);
-    return;
-  }
-
-  // Empty scanner input invites hallucinated findings.
-  if (!hasScannableContent(diff)) {
-    console.log(
-      `[PR] Skipping ${repo.full_name}#${pr.number} — no scannable code (dependency/generated-only diff)`,
-    );
-    releaseCheck(repo.full_name as string, prHead.sha as string, installationId, "no_scannable_changes", needsOrg ? org : undefined);
-    return;
-  }
-
-  const { filesChanged, linesAdded } = parseDiffStats(diff);
-
-  const scan = await saveScan({
-    repoFullName: repo.full_name as string,
-    repoGithubId: repo.id as number,
-    repoOwner: {
-      githubId: repoOwner.id as number,
-      login: repoOwner.login as string,
-      avatarUrl: repoOwner.avatar_url as string | null,
-    },
-    installationId,
-    isPrivate: (repo.private as boolean) ?? false,
-    triggerType: "pull_request",
-    triggerRef: String(pr.number),
-    commitSha: prHead.sha as string,
-    author: prUser.login as string,
-    filesChanged,
-    linesAdded,
-  });
 
   const jobData = {
     scanId: scan.id,

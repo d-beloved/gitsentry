@@ -80,7 +80,9 @@ export async function getRepoIdByFullName(repoFullName: string): Promise<string 
     .from("repos")
     .select("id")
     .eq("full_name", repoFullName)
-    .single();
+    .order("created_at", {ascending: false})
+    .limit(1)
+    .maybeSingle();
   return (data as {id: string} | null)?.id ?? null;
 }
 
@@ -88,22 +90,44 @@ export async function scanExistsForCommit(
   repoFullName: string,
   commitSha: string,
 ): Promise<boolean> {
-  const {data: repo} = await supabase
+  // full_name isn't unique (a recreated repo keeps the old row), so check every match.
+  const {data: repos} = await supabase
     .from("repos")
     .select("id")
-    .eq("full_name", repoFullName)
-    .single();
+    .eq("full_name", repoFullName);
 
-  if (!repo) return false;
+  const repoIds = ((repos ?? []) as {id: string}[]).map((r) => r.id);
+  if (!repoIds.length) return false;
 
   const {data} = await supabase
     .from("scans")
     .select("id")
-    .eq("repo_id", (repo as {id: string}).id)
+    .in("repo_id", repoIds)
     .eq("commit_sha", commitSha)
     .limit(1);
 
   return !!data?.length;
+}
+
+/** True if this call took the key; false if another delivery already holds it. */
+export async function claimWebhookKey(key: string): Promise<boolean> {
+  const {error} = await supabase.from("webhook_claims").insert({key});
+  if (!error) return true;
+  if (error.code === "23505") return false;
+  // Fail open (e.g. migration not yet run): the scan-exists check still guards most duplicates.
+  console.error(`[webhook] claim ${key} failed:`, error.message);
+  return true;
+}
+
+export async function releaseWebhookKey(key: string): Promise<void> {
+  const {error} = await supabase.from("webhook_claims").delete().eq("key", key);
+  if (error) console.error(`[webhook] release ${key} failed:`, error.message);
+}
+
+export async function purgeWebhookClaims(olderThanDays: number): Promise<void> {
+  const cutoff = new Date(Date.now() - olderThanDays * 86_400_000).toISOString();
+  const {error} = await supabase.from("webhook_claims").delete().lt("created_at", cutoff);
+  if (error) console.error("[webhook] claim purge failed:", error.message);
 }
 
 export async function saveScan(params: {

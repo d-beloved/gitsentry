@@ -4,11 +4,13 @@ jest.mock("../../db/queries", () => ({
   markScanCreditRefunded: jest.fn().mockResolvedValue(undefined),
   getOrgByRepoId: jest.fn(),
   refundScanSlot: jest.fn().mockResolvedValue(undefined),
+  purgeWebhookClaims: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../notifier", () => ({
   notifyScanFailure: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../github", () => ({
+  hasRequiredCheck: jest.requireActual("../github").hasRequiredCheck,
   postIncompleteCheckRun: jest.fn().mockResolvedValue(undefined),
 }));
 
@@ -155,13 +157,14 @@ describe("reapStrandedScans", () => {
     expect(mockCheckRun).not.toHaveBeenCalled();
   });
 
-  it("posts no check run for a Pro org whose subscription has lapsed", async () => {
+  // Branch protection removal is best-effort, so a lapsed org's PR may still require our check.
+  it("closes out the check run for a lapsed org, like the worker does", async () => {
     mockGetStranded.mockResolvedValue([strandedScan()]);
-    mockGetOrg.mockResolvedValue(org({ subscription_status: "past_due" }));
+    mockGetOrg.mockResolvedValue(org({ plan: "free", subscription_status: "past_due" }));
 
     await reapStrandedScans();
 
-    expect(mockCheckRun).not.toHaveBeenCalled();
+    expect(mockCheckRun).toHaveBeenCalledWith("acme/api", "abc1234def5678", 99, true);
   });
 
   it("posts no check run for a push scan", async () => {

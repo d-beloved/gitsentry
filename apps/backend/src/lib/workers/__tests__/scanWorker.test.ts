@@ -463,6 +463,22 @@ describe("processScanJob — issues already on record", () => {
     );
   });
 
+  it("completes the scan when the alert fails, since the review is already posted", async () => {
+    const fresh = issue({id: "f-new"});
+    (analyzeCode as jest.Mock).mockResolvedValue({issues: [fresh], summary: "s"});
+    (saveFindings as jest.Mock).mockResolvedValue([fresh]);
+    (notifyIfNeeded as jest.Mock).mockRejectedValueOnce(new Error("slack timed out"));
+    const logged = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(processScanJob(baseJob)).resolves.toBeUndefined();
+    logged.mockRestore();
+
+    expect(refundScanSlot).not.toHaveBeenCalled();
+    expect(updateScanStatus).toHaveBeenLastCalledWith(
+      "scan-1", [fresh], expect.any(Number), "complete", expect.anything(),
+    );
+  });
+
   it("sends no alert when every issue was already on record", async () => {
     const dupe = issue({id: "f-dupe", duplicate_of: "f-pr3"});
     (analyzeCode as jest.Mock).mockResolvedValue({issues: [dupe], summary: "s"});

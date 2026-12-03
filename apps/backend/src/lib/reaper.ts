@@ -4,9 +4,10 @@ import {
   markScanCreditRefunded,
   getOrgByRepoId,
   refundScanSlot,
+  purgeWebhookClaims,
 } from "../db/queries";
 import { notifyScanFailure } from "./notifier";
-import { postIncompleteCheckRun } from "./github";
+import { hasRequiredCheck, postIncompleteCheckRun } from "./github";
 import type { StrandedScanRow } from "../db/queries";
 import type { OrgWithUsage } from "../db/types";
 
@@ -19,6 +20,8 @@ const DEFAULT_QUEUE_MINUTES = 60;
 const DEFAULT_RUN_MINUTES = 15;
 const DEFAULT_INTERVAL_MINUTES = 5;
 const BATCH_LIMIT = 50;
+// Older repeats are still caught by the scan-exists check.
+const CLAIM_RETENTION_DAYS = 7;
 
 function envMinutes(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -109,9 +112,7 @@ function closeOutCheckRun(
   org: OrgWithUsage | null,
   creditRefunded: boolean,
 ): void {
-  const isPro =
-    org?.plan === "pro" &&
-    (org.subscription_status === "active" || org.subscription_status == null);
+  const isPro = hasRequiredCheck(org);
   const installationId = scan.repos?.installation_id;
   const repoFullName = scan.repos?.full_name;
 
@@ -164,5 +165,17 @@ export function startReaper(): NodeJS.Timeout | null {
     `[reaper] Started — every ${intervalMinutes}m, reaping scans never picked up after ${queueMinutes}m or running over ${runMinutes}m`,
   );
 
+  return timer;
+}
+
+/** Runs even with the reaper off, so the claims table can't grow without bound. */
+export function startClaimPurge(): NodeJS.Timeout {
+  const purge = (): void => {
+    purgeWebhookClaims(CLAIM_RETENTION_DAYS).catch((err: Error) =>
+      console.error("[reaper] claim purge failed:", err.message));
+  };
+  purge();
+  const timer = setInterval(purge, 60 * 60_000);
+  timer.unref();
   return timer;
 }

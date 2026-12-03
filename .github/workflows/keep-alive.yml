@@ -1,0 +1,16 @@
+name: Keep backend awake
+
+# Pings the backend so an idle-sleeping host is awake when a GitHub webhook arrives.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    if: github.repository == 'd-beloved/gitsentry'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping health endpoint
+        run: curl -fsS --retry 3 --retry-delay 10 --max-time 90 https://api.gitsentry.dev/health

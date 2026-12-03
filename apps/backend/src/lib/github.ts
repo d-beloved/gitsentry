@@ -366,7 +366,7 @@ export async function postCheckRun(
 
 // Paddle sets plan:"free" on lapse, so status is the only sign the org's repos
 // may still carry our branch protection.
-const LAPSED_SUBSCRIPTION_STATUSES = new Set(["canceled", "past_due", "payment_failed"]);
+const LAPSED_SUBSCRIPTION_STATUSES = new Set(["canceled", "past_due", "paused", "payment_failed"]);
 
 /** Whether our check may be required (an unreported PR would block forever); lapsed orgs included since protection removal is best-effort. */
 export function hasRequiredCheck(
