@@ -6,8 +6,13 @@ import sweepRouter from "./api/sweep";
 import rescanRouter from "./api/rescan";
 import evalRouter from "./api/eval";
 import prCommentRouter from "./api/prComment";
-import {startReaper} from "./lib/reaper";
+import {startClaimPurge, startReaper} from "./lib/reaper";
 import {startAiSettingsSync} from "./lib/aiSettings";
+
+// Log a stray rejection instead of letting it kill in-flight inline scans.
+process.on("unhandledRejection", (reason) => {
+  console.error("[process] unhandled rejection:", reason);
+});
 
 const app = express();
 
@@ -21,30 +26,24 @@ const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
 
 app.use(cors({origin: ALLOWED_ORIGINS, credentials: true}));
 
-const webhookLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {error: "Too many requests"},
-});
+function limiter(max: number) {
+  return rateLimit({
+    windowMs: 60 * 1000,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {error: "Too many requests"},
+  });
+}
 
-const sweepLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {error: "Too many requests"},
-});
-
-// Dashboard-driven internal calls; one per triage action, so looser than sweeps.
-const internalLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {error: "Too many requests"},
-});
+// Runs before signature checks, and GitHub delivers from a handful of IPs.
+const webhookLimiter = limiter(600);
+// Separate instances so one endpoint's traffic never spends another's budget.
+const sweepLimiter = limiter(5);
+const evalLimiter = limiter(5);
+// Dashboard-driven, one call per triage action from the web app's server IPs.
+const rescanLimiter = limiter(120);
+const internalLimiter = limiter(60);
 
 app.use(
   express.json({
@@ -60,8 +59,8 @@ app.get("/health", (_req: Request, res: Response) =>
 
 app.use("/webhook", webhookLimiter, webhookRouter);
 app.use("/api/sweep", sweepLimiter, sweepRouter);
-app.use("/api/rescan", sweepLimiter, rescanRouter);
-app.use("/api/eval", sweepLimiter, evalRouter);
+app.use("/api/rescan", rescanLimiter, rescanRouter);
+app.use("/api/eval", evalLimiter, evalRouter);
 app.use("/api/pr-comment", internalLimiter, prCommentRouter);
 
 app.use((_req: Request, res: Response) =>
@@ -73,6 +72,7 @@ app.listen(PORT, () => {
   console.log(`Gitsentry.dev backend listening on port ${PORT}`);
   console.log(`Webhook endpoint: POST http://localhost:${PORT}/webhook`);
   startReaper();
+  startClaimPurge();
   startAiSettingsSync();
 });
 

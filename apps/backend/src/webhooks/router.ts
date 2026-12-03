@@ -7,6 +7,7 @@ import { handleInstallationRepositories } from "./installationRepositories";
 import { handleRepository } from "./repository";
 import { handleGithubAppAuthorization } from "./githubAppAuthorization";
 import { handleIssueComment } from "./issueComment";
+import { claimWebhookKey, releaseWebhookKey } from "../db/queries";
 
 const router = express.Router();
 
@@ -47,6 +48,13 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
 
   console.log(`[webhook] event=${event} delivery=${delivery}`);
 
+  // GitHub retries and manual redeliveries reuse the delivery ID.
+  const claimKey = delivery ? `delivery:${delivery}` : null;
+  if (claimKey && !(await claimWebhookKey(claimKey))) {
+    console.log(`[webhook] Skipping repeated delivery ${delivery}`);
+    return;
+  }
+
   try {
     if (event === "pull_request") await handlePR(req.body);
     if (event === "check_run") await handleCheckRun(req.body);
@@ -57,6 +65,8 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
     if (event === "issue_comment") await handleIssueComment(req.body);
   } catch (err) {
     console.error(`[webhook] error processing event=${event} delivery=${delivery}:`, err);
+    // Freed so a manual redelivery from GitHub can retry it.
+    if (claimKey) await releaseWebhookKey(claimKey);
   }
 });
 

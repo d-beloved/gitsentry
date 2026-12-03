@@ -2,6 +2,7 @@ import express, {Request, Response} from "express";
 import {requireInternalKey} from "./internalAuth";
 import {getPRCommentTargets} from "../db/queries";
 import {refreshPRComment} from "../lib/prComment";
+import {asyncRoute} from "./asyncRoute";
 
 const router = express.Router();
 
@@ -15,7 +16,7 @@ const verifyInternalKey = requireInternalKey("pr-comment");
 router.post(
   "/refresh",
   verifyInternalKey,
-  async (req: Request, res: Response): Promise<void> => {
+  asyncRoute("pr-comment", async (req: Request, res: Response): Promise<void> => {
     const scanIds = (req.body as {scanIds?: unknown})?.scanIds;
     if (
       !Array.isArray(scanIds) ||
@@ -50,7 +51,7 @@ router.post(
       refreshed: results.filter((r) => r.status === "fulfilled" && r.value).length,
       failed: results.filter((r) => r.status === "rejected").length,
     });
-  },
+  }),
 );
 
 export default router;

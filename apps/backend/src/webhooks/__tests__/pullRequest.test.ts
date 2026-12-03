@@ -6,6 +6,7 @@ jest.mock("../../lib/github", () => ({
   postSyncSkipComment: jest.fn().mockResolvedValue(undefined),
   postSubscriptionPausedComment: jest.fn().mockResolvedValue(1),
   postSkippedCheckRun: jest.fn().mockResolvedValue(undefined),
+  postIncompleteCheckRun: jest.fn().mockResolvedValue(undefined),
   hasRequiredCheck: jest.requireActual("../../lib/github").hasRequiredCheck,
 }));
 jest.mock("../../db/queries", () => ({
@@ -17,14 +18,16 @@ jest.mock("../../db/queries", () => ({
   getPreviousPRCommentId: jest.fn().mockResolvedValue(null),
   updateScanCommentId: jest.fn().mockResolvedValue(undefined),
   getRepoIdByFullName: jest.fn().mockResolvedValue("repo-1"),
+  claimWebhookKey: jest.fn().mockResolvedValue(true),
+  releaseWebhookKey: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../../lib/queue", () => ({
   dispatchScan: jest.fn(),
 }));
 
 import { handlePR } from "../pullRequest";
-import { getDiff, postSkippedCheckRun } from "../../lib/github";
-import { getOrgByInstallationId, scanExistsForCommit } from "../../db/queries";
+import { getDiff, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
+import { getOrgByInstallationId, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
 import { dispatchScan } from "../../lib/queue";
 
 const PRO = {id: "org-1", plan: "pro", subscription_status: "active"};
@@ -166,5 +169,59 @@ describe("handlePR — releasing a required check on skips", () => {
       handlePR(payload({login: "dependabot[bot]", type: "Bot"})),
     ).resolves.toBeUndefined();
     await flush();
+  });
+});
+
+describe("handlePR — resolving the check when setup throws", () => {
+  it("completes the required check when the diff fetch throws", async () => {
+    (getDiff as jest.Mock).mockRejectedValue(new Error("502 bad gateway"));
+
+    await expect(handlePR(payload())).rejects.toThrow("502 bad gateway");
+    await flush();
+
+    expect(dispatchScan).not.toHaveBeenCalled();
+    expect(postIncompleteCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", 42, false);
+  });
+
+  it("completes the required check when saving the scan row throws", async () => {
+    (saveScan as jest.Mock).mockRejectedValueOnce(new Error("db down"));
+
+    await expect(handlePR(payload())).rejects.toThrow("db down");
+    await flush();
+
+    expect(postIncompleteCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", 42, false);
+  });
+
+  it("posts nothing for a free org, which has no required check", async () => {
+    (getOrgByInstallationId as jest.Mock).mockResolvedValue(FREE);
+    (getDiff as jest.Mock).mockRejectedValue(new Error("502 bad gateway"));
+
+    await expect(handlePR(payload())).rejects.toThrow();
+    await flush();
+
+    expect(postIncompleteCheckRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("handlePR — concurrent deliveries for one commit", () => {
+  it("scans once when a second delivery loses the commit claim", async () => {
+    (claimWebhookKey as jest.Mock).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    await handlePR(payload());
+    await handlePR(payload());
+    await flush();
+
+    expect(saveScan).toHaveBeenCalledTimes(1);
+    expect(dispatchScan).toHaveBeenCalledTimes(1);
+  });
+
+  it("frees the commit claim when setup throws, so a redelivery can retry", async () => {
+    (getDiff as jest.Mock).mockRejectedValue(new Error("502 bad gateway"));
+
+    await expect(handlePR(payload())).rejects.toThrow();
+
+    const key = (claimWebhookKey as jest.Mock).mock.calls[0][0];
+    expect(key).toMatch(/^pr-commit:.+:abc1234$/);
+    expect(releaseWebhookKey).toHaveBeenCalledWith(key);
   });
 });

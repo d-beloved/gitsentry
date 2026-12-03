@@ -31,9 +31,7 @@ import {
 } from "../../db/queries";
 import { notifyIfNeeded, notifyScanFailure } from "../notifier";
 import { trackedElsewhere } from "../prComment";
-
-// Paddle sets plan:"free" on lapse, so entitlement keys off status, not plan.
-const LAPSED_SUBSCRIPTION_STATUSES = new Set(["canceled", "past_due", "payment_failed"]);
+import { isLapsedSubscription } from "../entitlement";
 import type { ScanJobData, Finding } from "../../../../../packages/scanner-contract/types";
 
 const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
@@ -103,7 +101,7 @@ export async function processScanJob(
     const scanLimit = SCAN_LIMITS[org?.plan ?? "free"] ?? SCAN_LIMITS.free;
 
     // Lapsed: record an explicit skip (never "clean"), no credit claimed.
-    if (!quotaAlreadyClaimed && org?.subscription_status && LAPSED_SUBSCRIPTION_STATUSES.has(org.subscription_status)) {
+    if (!quotaAlreadyClaimed && org && isLapsedSubscription(org)) {
       console.log(`[worker] Scan ${scanId} skipped: subscription ${org.subscription_status}`);
       await updateScanStatus(scanId, [], 0, "skipped", { failureReason: "subscription_inactive" });
       releaseCheck({prNumber, commitSha}, repoFullName, installationId, org, "subscription_inactive");
@@ -276,12 +274,13 @@ export async function processScanJob(
 
     // Issues already on record from another PR or branch were alerted on then.
     const fresh = findings.filter((f) => !f.duplicate_of);
+    // The review is already posted, so an alert failure must not fail the scan.
     if (fresh.length > 0) {
       await withTimeout(
         notifyIfNeeded(repoId, repoFullName, fresh, triggerType, branch, scanId),
         30_000,
         "notifyIfNeeded",
-      );
+      ).catch((err: Error) => console.error("[worker] notifyIfNeeded failed:", err.message));
     }
 
     if (prNumber != null && commitSha && isPro) {

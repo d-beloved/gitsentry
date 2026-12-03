@@ -15,6 +15,7 @@ import {
   failEvalRun,
   evalRunInFlight,
 } from "../db/queries";
+import {asyncRoute} from "./asyncRoute";
 
 const router = express.Router();
 
@@ -35,7 +36,7 @@ function currentConfig() {
 router.post(
   "/",
   verifyInternalKey,
-  async (req: Request, res: Response): Promise<void> => {
+  asyncRoute("eval", async (req: Request, res: Response): Promise<void> => {
     const {label} = req.body as {label?: string};
 
     if (await evalRunInFlight()) {
@@ -71,7 +72,7 @@ router.post(
     res.status(202).json({runId, fixturesTotal, ...config});
 
     void runSweep(runId);
-  },
+  }),
 );
 
 // Every throw must be caught: an unhandled rejection would kill the worker mid-scan.
@@ -90,7 +91,9 @@ async function runSweep(runId: string): Promise<void> {
     );
   } catch (err) {
     console.error(`[eval] run ${runId} failed:`, err);
-    await failEvalRun(runId, (err as Error).message ?? String(err));
+    await failEvalRun(runId, (err as Error).message ?? String(err)).catch((e: Error) =>
+      console.error(`[eval] failEvalRun(${runId}) failed:`, e.message),
+    );
   }
 }
 

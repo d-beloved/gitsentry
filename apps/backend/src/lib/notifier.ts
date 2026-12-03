@@ -9,6 +9,8 @@ import type { Finding, Severity } from "../../../../packages/scanner-contract/ty
 
 const FROM_EMAIL = process.env.FROM_EMAIL;
 const PRODUCT_URL = process.env.PRODUCT_URL;
+// A slow alert endpoint must not hold up the scan that triggered it.
+const NOTIFY_TIMEOUT_MS = 10_000;
 
 async function postToSlack(
   webhookUrl: string,
@@ -85,6 +87,7 @@ async function postToSlack(
   const res = await fetch(webhookUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({ text: header, blocks }),
   });
 
@@ -197,6 +200,7 @@ async function sendAlertEmail(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ from: FROM_EMAIL, to: [to], subject, html }),
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -329,6 +333,7 @@ async function postFailureToSlack(
   const res = await fetch(webhookUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({ text: `Gitsentry.dev — scan failed in ${p.repoFullName}`, blocks }),
   });
   if (!res.ok) throw new Error(`Slack webhook returned HTTP ${res.status}`);
@@ -382,6 +387,7 @@ async function sendFailureEmail(
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({ from: FROM_EMAIL, to: [to], subject, html }),
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");

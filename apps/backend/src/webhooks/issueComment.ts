@@ -3,9 +3,11 @@ import {
   saveScan,
   getOrgByInstallationId,
   tryClaimScan,
+  markScanQuotaClaimed,
 } from "../db/queries";
 import {parseDiffStats, truncateDiff} from "../lib/differ";
 import {dispatchScan} from "../lib/queue";
+import {manualScanBlockReason, releaseClaimedScanSlot} from "../lib/entitlement";
 
 const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
 
@@ -51,6 +53,29 @@ export async function handleIssueComment(
   const org = await getOrgByInstallationId(installationId);
   const plan = org?.plan ?? "free";
 
+  // Must gate here: with quotaAlreadyClaimed the worker skips its lapse check.
+  const blocked = manualScanBlockReason(org, isPrivate);
+  if (blocked) {
+    await octokit.request(
+      "POST /repos/{owner}/{repo}/issues/{issue_number}/comments",
+      {
+        owner,
+        repo: repoName,
+        issue_number: prNumber,
+        body: [
+          `> ${normalizedBody}`,
+          "",
+          blocked === "subscription_inactive"
+            ? `@${sender} — scan not started. Your subscription is inactive; [reactivate it](${process.env.PRODUCT_URL}/dashboard/billing) to resume scanning.`
+            : `@${sender} — scan not started. Private repositories need a paid plan; [upgrade](${process.env.PRODUCT_URL}/dashboard/billing) to scan this one.`,
+          "",
+          `_Powered by [Gitsentry.dev](${process.env.PRODUCT_URL})_`,
+        ].join("\n"),
+      },
+    );
+    return;
+  }
+
   const scanLimit = SCAN_LIMITS[plan] ?? SCAN_LIMITS.free;
   const claimed = org
     ? await tryClaimScan(
@@ -59,7 +84,7 @@ export async function handleIssueComment(
       )
     : false;
 
-  if (!claimed) {
+  if (!org || !claimed) {
     await octokit.request(
       "POST /repos/{owner}/{repo}/issues/{issue_number}/comments",
       {
@@ -93,49 +118,77 @@ export async function handleIssueComment(
   const quotaLine = `_This scan uses 1 of your ${remaining} remaining scans this month._`;
 
   const isScanCommand = normalizedBody === "/gitsentry scan";
-  await octokit.request(
-    "POST /repos/{owner}/{repo}/issues/{issue_number}/comments",
-    {
-      owner,
-      repo: repoName,
-      issue_number: prNumber,
-      body: [
-        `> ${normalizedBody}`,
-        "",
-        `🔄 **Gitsentry.dev** — ${isScanCommand ? "scan" : "re-scan"} triggered by @${sender}`,
-        "",
-        `Scanning \`${commitSha.slice(0, 7)}\`… the existing GitSentry security comment on this PR will be updated with new results. This takes 30–60 seconds.`,
-        quotaLine,
-        "",
-        `_Powered by [Gitsentry.dev](${process.env.PRODUCT_URL})_`,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    },
-  );
 
-  const diff = await getDiff(repoFullName, prNumber, installationId);
-  if (!diff || diff.length < 10) return;
+  // Until a scan row owns the slot, every exit must hand it back.
+  let scan: Awaited<ReturnType<typeof saveScan>> | null = null;
+  let diff = "";
+  let acknowledged = false;
+  let diffFetched = false;
+  try {
+    await octokit.request(
+      "POST /repos/{owner}/{repo}/issues/{issue_number}/comments",
+      {
+        owner,
+        repo: repoName,
+        issue_number: prNumber,
+        body: [
+          `> ${normalizedBody}`,
+          "",
+          `🔄 **Gitsentry.dev** — ${isScanCommand ? "scan" : "re-scan"} triggered by @${sender}`,
+          "",
+          `Scanning \`${commitSha.slice(0, 7)}\`… the existing GitSentry security comment on this PR will be updated with new results. This takes 30–60 seconds.`,
+          quotaLine,
+          "",
+          `_Powered by [Gitsentry.dev](${process.env.PRODUCT_URL})_`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      },
+    );
+    acknowledged = true;
 
-  const {filesChanged, linesAdded} = parseDiffStats(diff);
-
-  const scan = await saveScan({
-    repoFullName,
-    repoGithubId: repo.id as number,
-    repoOwner: {
-      githubId: (repo.owner as Record<string, unknown>).id as number,
-      login: (repo.owner as Record<string, unknown>).login as string,
-      avatarUrl: (repo.owner as Record<string, unknown>).avatar_url as string | null,
-    },
-    installationId,
-    isPrivate,
-    triggerType: "pull_request",
-    triggerRef: String(prNumber),
-    commitSha,
-    author: prAuthor,
-    filesChanged,
-    linesAdded,
-  });
+    diff = await getDiff(repoFullName, prNumber, installationId);
+    diffFetched = true;
+    if (diff && diff.length >= 10) {
+      const {filesChanged, linesAdded} = parseDiffStats(diff);
+      scan = await saveScan({
+        repoFullName,
+        repoGithubId: repo.id as number,
+        repoOwner: {
+          githubId: (repo.owner as Record<string, unknown>).id as number,
+          login: (repo.owner as Record<string, unknown>).login as string,
+          avatarUrl: (repo.owner as Record<string, unknown>).avatar_url as string | null,
+        },
+        installationId,
+        isPrivate,
+        triggerType: "pull_request",
+        triggerRef: String(prNumber),
+        commitSha,
+        author: prAuthor,
+        filesChanged,
+        linesAdded,
+      });
+    }
+  } finally {
+    if (!scan) {
+      await releaseClaimedScanSlot(org, "issue_comment");
+      // Without this the "Scanning…" comment would promise results that never come.
+      if (acknowledged) {
+        const reason = diffFetched && diff.length < 10
+          ? "this PR has no changes to scan."
+          : "the scan couldn't be started. Please try again in a minute.";
+        await octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+          owner,
+          repo: repoName,
+          issue_number: prNumber,
+          body: `⚠️ **Gitsentry.dev** — ${reason} This did not use a scan from your quota.`,
+        }).catch((err: Error) => console.error("[issue_comment] follow-up comment failed:", err.message));
+      }
+    }
+  }
+  if (!scan) return;
+  // Lets the reaper refund the slot if the job is dropped.
+  await markScanQuotaClaimed(scan.id);
 
   const jobData = {
     scanId: scan.id,

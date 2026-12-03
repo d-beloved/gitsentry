@@ -9,6 +9,7 @@ import {
   updateScanStatus,
   verifyRepoInstallation,
   getOrgByRepoId,
+  getRepoRow,
   tryClaimSweepTrial,
   refundSweepTrial,
   tryClaimMonthlySweep,
@@ -16,6 +17,8 @@ import {
   recordAiUsage,
 } from "../db/queries";
 import {truncateDiff, extractScannablePaths} from "../lib/differ";
+import {asyncRoute} from "./asyncRoute";
+import {manualScanBlockReason} from "../lib/entitlement";
 
 const router = express.Router();
 
@@ -24,23 +27,21 @@ const verifyInternalKey = requireInternalKey("sweep");
 router.post(
   "/",
   verifyInternalKey,
-  async (req: Request, res: Response): Promise<void> => {
+  asyncRoute("sweep", async (req: Request, res: Response): Promise<void> => {
     const {
       repoId,
-      repoFullName,
       branch = "main",
       installationId,
     } = req.body as {
       repoId?: string;
-      repoFullName?: string;
       branch?: string;
       installationId?: number;
     };
 
-    if (!repoId || !repoFullName || !installationId) {
+    if (!repoId || !installationId) {
       res
         .status(400)
-        .json({error: "repoId, repoFullName, and installationId are required"});
+        .json({error: "repoId and installationId are required"});
       return;
     }
 
@@ -49,6 +50,14 @@ router.post(
       res.status(403).json({error: "Forbidden"});
       return;
     }
+
+    // Use the verified row's name; a caller-supplied one could point at another repo.
+    const repoRow = await getRepoRow(repoId);
+    if (!repoRow) {
+      res.status(404).json({error: "Repo not found"});
+      return;
+    }
+    const repoFullName = repoRow.full_name;
 
     // Free gets one lifetime trial; paid plans get a monthly quota.
     const SWEEP_LIMITS: Record<string, number> = {free: 1, starter: 1, pro: 10};
@@ -61,6 +70,19 @@ router.post(
 
     if (!org) {
       res.status(403).json({error: "Organisation not found for this repo"});
+      return;
+    }
+
+    // Same gates as PR scans: no lapsed orgs, no private repos on the free plan.
+    const blocked = manualScanBlockReason(org, repoRow.is_private);
+    if (blocked) {
+      res.status(402).json({
+        error:
+          blocked === "subscription_inactive"
+            ? "Your subscription is inactive. Update your payment method to run sweeps."
+            : "Private repositories need a paid plan to be swept.",
+        upgradeUrl: `${process.env.PRODUCT_URL}/dashboard/billing`,
+      });
       return;
     }
 
@@ -191,7 +213,7 @@ router.post(
       // Never expose raw error messages to callers.
       res.status(500).json({error: "Sweep failed. Please try again."});
     }
-  },
+  }),
 );
 
 export default router;
