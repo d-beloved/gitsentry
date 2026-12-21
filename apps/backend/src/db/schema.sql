@@ -150,6 +150,20 @@ CREATE TABLE IF NOT EXISTS webhook_claims (
 CREATE INDEX IF NOT EXISTS idx_webhook_claims_created_at ON webhook_claims(created_at);
 ALTER TABLE webhook_claims ENABLE ROW LEVEL SECURITY;
 
+-- Organization members and the user's active org. Service role only.
+-- move_subscription() lives in docs/migrations/013_org_members.sql.
+CREATE TABLE IF NOT EXISTS org_members (
+  org_id     UUID NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  github_id  BIGINT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  repo_ids   BIGINT[],
+  synced_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (org_id, github_id)
+);
+CREATE INDEX IF NOT EXISTS idx_org_members_github_id ON org_members(github_id);
+ALTER TABLE org_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS active_org_id UUID REFERENCES orgs(id) ON DELETE SET NULL;
+
 -- Migrations for existing deployments (no-ops on a fresh install)
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS affected_component    TEXT;
@@ -226,6 +240,9 @@ ALTER TABLE repos ADD COLUMN IF NOT EXISTS installation_id BIGINT;
 
 -- Distinguishes "removed from installation" from "never scanned yet".
 ALTER TABLE repos ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ;
+-- Removed repos are kept until purge_after (30 days) so a re-install re-links them by github_id.
+ALTER TABLE repos ADD COLUMN IF NOT EXISTS purge_after TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_repos_purge_after ON repos(purge_after) WHERE purge_after IS NOT NULL;
 ALTER TABLE repos ADD COLUMN IF NOT EXISTS default_branch   TEXT DEFAULT 'main';
 
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS paddle_customer_id       TEXT;

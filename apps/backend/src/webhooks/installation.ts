@@ -1,4 +1,5 @@
 import { supabase } from "../db/client";
+import { attachRepos, removedRepoFields, type InstalledRepo } from "../db/queries";
 
 export async function handleInstallation(
   payload: Record<string, unknown>,
@@ -39,26 +40,14 @@ export async function handleInstallation(
     if (installErr)
       throw new Error(`[installation] record upsert failed: ${installErr.message}`);
 
-    if (repositories.length) {
-      const repoRows = repositories.map((r) => ({
-        github_id: r.id,
-        full_name: r.full_name,
-        org_id: (org as { id: string }).id,
-        installation_id: installation.id,
-        is_private: (r.private as boolean) ?? false,
-        is_active: false,
-      }));
-
-      const { error: repoErr } = await supabase
-        .from("repos")
-        .upsert(repoRows, { onConflict: "github_id" });
-
-      if (repoErr)
-        throw new Error(`[installation] repo upsert failed: ${repoErr.message}`);
-    }
+    const { relinked } = await attachRepos(
+      (org as { id: string }).id,
+      installation.id as number,
+      repositories as unknown as InstalledRepo[],
+    );
 
     console.log(
-      `[installation] installed on ${account.login} (${account.type}) by github:${sender.id} — install_id=${installation.id}, repos=${repositories.length}`,
+      `[installation] installed on ${account.login} (${account.type}) by github:${sender.id} — install_id=${installation.id}, repos=${repositories.length}, relinked=${relinked}`,
     );
   }
 
@@ -77,72 +66,16 @@ export async function handleInstallation(
   }
 
   if (action === "deleted") {
-    const { data: orgData } = await supabase
-      .from("orgs")
-      .select("id")
-      .eq("github_id", account.id)
-      .single();
+    // Soft delete: a re-install (or the repo moving to another account) re-links them.
+    const fields = removedRepoFields();
+    const { error: repoErr } = await supabase
+      .from("repos")
+      .update(fields)
+      .eq("installation_id", installation.id)
+      .is("removed_at", null);
 
-    if (orgData) {
-      const { data: repoRows } = await supabase
-        .from("repos")
-        .select("id")
-        .eq("org_id", (orgData as { id: string }).id);
-
-      if (repoRows?.length) {
-        const repoIds = (repoRows as Array<{ id: string }>).map((r) => r.id);
-
-        // Archive findings stripped of identifying info before deletion.
-        const { data: findings } = await supabase
-          .from("findings")
-          .select(
-            "severity, category, description, fix_suggestion, is_false_positive, file_path",
-          )
-          .in("repo_id", repoIds);
-
-        if (findings?.length) {
-          const corpusRows = (
-            findings as Array<{
-              severity: string;
-              category: string;
-              description: string;
-              fix_suggestion: string;
-              is_false_positive: boolean | null;
-              file_path: string | null;
-            }>
-          ).map((f) => ({
-            severity: f.severity,
-            category: f.category,
-            description: f.description,
-            fix_suggestion: f.fix_suggestion,
-            is_false_positive: f.is_false_positive ?? false,
-            language_hint: f.file_path?.split(".").pop()?.toLowerCase() ?? null,
-          }));
-
-          const { error: corpusErr } = await supabase
-            .from("training_corpus")
-            .insert(corpusRows);
-
-          if (corpusErr) {
-            console.warn(
-              `[installation] training corpus insert failed: ${corpusErr.message}`,
-            );
-          } else {
-            console.log(
-              `[installation] archived ${corpusRows.length} anonymized findings to training corpus`,
-            );
-          }
-        }
-
-        const { error: repoDelErr } = await supabase
-          .from("repos")
-          .delete()
-          .in("id", repoIds);
-
-        if (repoDelErr)
-          throw new Error(`[installation] repo deletion failed: ${repoDelErr.message}`);
-      }
-    }
+    if (repoErr)
+      throw new Error(`[installation] repo removal failed: ${repoErr.message}`);
 
     const { error } = await supabase
       .from("installations")
@@ -152,7 +85,7 @@ export async function handleInstallation(
     if (error) throw new Error(`[installation] delete failed: ${error.message}`);
 
     console.log(
-      `[installation] deleted on ${account.login} — all data removed, findings anonymized`,
+      `[installation] deleted on ${account.login} — install_id=${installation.id}, repos kept until ${fields.purge_after}`,
     );
   }
 }
