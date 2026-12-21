@@ -1,5 +1,10 @@
 import { supabase } from "../db/client";
-import { getOrgByInstallationId } from "../db/queries";
+import {
+  attachRepos,
+  getOrgByInstallationId,
+  removedRepoFields,
+  type InstalledRepo,
+} from "../db/queries";
 import { setupBranchProtection, removeBranchProtection } from "../lib/github";
 
 export async function handleInstallationRepositories(
@@ -23,25 +28,14 @@ export async function handleInstallationRepositories(
   }
 
   if (action === "added" && repositoriesAdded.length) {
-    const repoRows = repositoriesAdded.map((r) => ({
-      github_id: r.id,
-      full_name: r.full_name,
-      org_id: org.id,
-      installation_id: installationId,
-      is_private: (r.private as boolean) ?? false,
-      is_active: false,
-      removed_at: null,
-    }));
-
-    const { error } = await supabase
-      .from("repos")
-      .upsert(repoRows, { onConflict: "github_id" });
-
-    if (error)
-      throw new Error(`[installation_repositories] add failed: ${error.message}`);
+    const { relinked } = await attachRepos(
+      org.id,
+      installationId,
+      repositoriesAdded as unknown as InstalledRepo[],
+    );
 
     console.log(
-      `[installation_repositories] added ${repositoriesAdded.length} repos to org ${org.id}`,
+      `[installation_repositories] added ${repositoriesAdded.length} repos to org ${org.id} (relinked=${relinked})`,
     );
 
     if (org.plan === "pro") {
@@ -66,7 +60,8 @@ export async function handleInstallationRepositories(
       const { data: repoDetails } = await supabase
         .from("repos")
         .select("full_name, default_branch")
-        .in("github_id", githubIds);
+        .in("github_id", githubIds)
+        .eq("installation_id", installationId);
 
       if (repoDetails?.length) {
         await Promise.allSettled(
@@ -87,10 +82,13 @@ export async function handleInstallationRepositories(
       }
     }
 
+    // Scoped to this installation: a transferred repo may already be re-linked elsewhere.
     const { error } = await supabase
       .from("repos")
-      .update({ is_active: false, removed_at: new Date().toISOString() })
-      .in("github_id", githubIds);
+      .update(removedRepoFields())
+      .in("github_id", githubIds)
+      .eq("installation_id", installationId)
+      .is("removed_at", null);
 
     if (error)
       throw new Error(`[installation_repositories] remove failed: ${error.message}`);

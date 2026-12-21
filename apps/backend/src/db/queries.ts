@@ -73,6 +73,146 @@ export async function getOrgByInstallationId(
   return (data?.orgs as unknown as OrgWithUsage) ?? null;
 }
 
+export const REPO_GRACE_DAYS = 30;
+
+/** Soft-delete fields: the repo and its history are kept until purge_after. */
+export function removedRepoFields(now: Date = new Date()): {
+  is_active: false;
+  removed_at: string;
+  purge_after: string;
+} {
+  return {
+    is_active: false,
+    removed_at: now.toISOString(),
+    purge_after: new Date(now.getTime() + REPO_GRACE_DAYS * 86_400_000).toISOString(),
+  };
+}
+
+export interface InstalledRepo {
+  id: number;
+  full_name: string;
+  private?: boolean;
+}
+
+// Known github_ids (kept in the grace period, or transferred) are re-linked with their
+// history and watch settings; the rest are inserted inactive.
+export async function attachRepos(
+  orgId: string,
+  installationId: number,
+  repos: InstalledRepo[],
+): Promise<{relinked: number; inserted: number}> {
+  if (!repos.length) return {relinked: 0, inserted: 0};
+
+  const {data: existing, error: selErr} = await supabase
+    .from("repos")
+    .select("github_id, removed_at")
+    .in("github_id", repos.map((r) => r.id));
+  if (selErr) throw new Error(`attachRepos: lookup failed: ${selErr.message}`);
+
+  const removedAt = new Map(
+    ((existing ?? []) as {github_id: number; removed_at: string | null}[]).map((r) => [
+      Number(r.github_id),
+      r.removed_at,
+    ]),
+  );
+  const known = repos.filter((r) => removedAt.has(r.id));
+  const fresh = repos.filter((r) => !removedAt.has(r.id));
+
+  await Promise.all(
+    known.map(async (r) => {
+      const {error} = await supabase
+        .from("repos")
+        .update({
+          org_id: orgId,
+          installation_id: installationId,
+          full_name: r.full_name,
+          is_private: r.private ?? false,
+          removed_at: null,
+          purge_after: null,
+          ...(removedAt.get(r.id) ? {is_active: true} : {}),
+        })
+        .eq("github_id", r.id);
+      if (error) throw new Error(`attachRepos: re-link ${r.full_name} failed: ${error.message}`);
+    }),
+  );
+
+  if (fresh.length) {
+    const {error} = await supabase.from("repos").upsert(
+      fresh.map((r) => ({
+        github_id: r.id,
+        full_name: r.full_name,
+        org_id: orgId,
+        installation_id: installationId,
+        is_private: r.private ?? false,
+        is_active: false,
+      })),
+      {onConflict: "github_id"},
+    );
+    if (error) throw new Error(`attachRepos: insert failed: ${error.message}`);
+  }
+
+  return {relinked: known.length, inserted: fresh.length};
+}
+
+export interface ExpiredRepo {
+  id: string;
+  full_name: string;
+}
+
+export async function getExpiredRepos(limit: number): Promise<ExpiredRepo[]> {
+  const {data, error} = await supabase
+    .from("repos")
+    .select("id, full_name")
+    .lt("purge_after", new Date().toISOString())
+    .order("purge_after", {ascending: true})
+    .limit(limit);
+  if (error) throw new Error(`getExpiredRepos: ${error.message}`);
+  return (data ?? []) as ExpiredRepo[];
+}
+
+export interface CorpusSourceFinding {
+  severity: string;
+  category: string;
+  description: string;
+  fix_suggestion: string;
+  is_false_positive: boolean | null;
+  file_path: string | null;
+}
+
+export async function getRepoFindingsPage(
+  repoId: string,
+  from: number,
+  pageSize: number,
+): Promise<CorpusSourceFinding[]> {
+  const {data, error} = await supabase
+    .from("findings")
+    .select("severity, category, description, fix_suggestion, is_false_positive, file_path")
+    .eq("repo_id", repoId)
+    .order("id", {ascending: true})
+    .range(from, from + pageSize - 1);
+  if (error) throw new Error(`getRepoFindingsPage: ${error.message}`);
+  return (data ?? []) as CorpusSourceFinding[];
+}
+
+export async function insertTrainingCorpus(rows: Record<string, unknown>[]): Promise<void> {
+  for (let i = 0; i < rows.length; i += 500) {
+    const {error} = await supabase.from("training_corpus").insert(rows.slice(i, i + 500));
+    if (error) throw new Error(`insertTrainingCorpus: ${error.message}`);
+  }
+}
+
+/** False when the repo was re-linked (purge_after cleared) since it was selected. */
+export async function deleteExpiredRepo(repoId: string): Promise<boolean> {
+  const {data, error} = await supabase
+    .from("repos")
+    .delete()
+    .eq("id", repoId)
+    .lt("purge_after", new Date().toISOString())
+    .select("id");
+  if (error) throw new Error(`deleteExpiredRepo: ${error.message}`);
+  return !!data?.length;
+}
+
 // Scans
 
 export async function getRepoIdByFullName(repoFullName: string): Promise<string | null> {

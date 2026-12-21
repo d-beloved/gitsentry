@@ -6,7 +6,7 @@ import sweepRouter from "./api/sweep";
 import rescanRouter from "./api/rescan";
 import evalRouter from "./api/eval";
 import prCommentRouter from "./api/prComment";
-import {startClaimPurge, startReaper} from "./lib/reaper";
+import {startClaimPurge, startReaper, startRepoPurge} from "./lib/reaper";
 import {startAiSettingsSync} from "./lib/aiSettings";
 
 // Log a stray rejection instead of letting it kill in-flight inline scans.
@@ -73,6 +73,7 @@ app.listen(PORT, () => {
   console.log(`Webhook endpoint: POST http://localhost:${PORT}/webhook`);
   startReaper();
   startClaimPurge();
+  startRepoPurge();
   startAiSettingsSync();
 });
 
