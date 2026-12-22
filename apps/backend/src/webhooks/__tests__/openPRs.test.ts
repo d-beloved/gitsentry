@@ -131,3 +131,6 @@ it("keeps going after a PR or a repo fails, and retries it next time", async () 
   await expect(run(NOW)).resolves.toBe(1);
   await expect(run(NOW)).resolves.toBe(2);
 });
+
+// Makes this file a module, so its names stay its own.
+export {};
