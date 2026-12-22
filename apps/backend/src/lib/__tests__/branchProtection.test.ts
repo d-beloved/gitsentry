@@ -52,6 +52,16 @@ describe("setupBranchProtection", () => {
     expect(writes()[0][1]).toMatchObject({branch: "trunk", contexts: [CHECK]});
   });
 
+  it("switches required checks on when the branch has rules but none for checks", async () => {
+    github(() => ({required_pull_request_reviews: {}}));
+
+    await setupBranchProtection("acme/app", 42);
+
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0][0]).toBe(`PATCH ${PROTECTION}/required_status_checks`);
+    expect(writes()[0][1]).toMatchObject({branch: "trunk", strict: false, contexts: [CHECK]});
+  });
+
   it("writes nothing when our check is already required", async () => {
     github(() => ({required_status_checks: {contexts: [CHECK]}}));
 

@@ -1,9 +1,9 @@
-import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
+import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, postCheckProgress, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
 import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getScanSettings, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
 import { parseDiffStats, fitJobDiff, hasScannableContent } from "../lib/differ";
 import { isDependencyBot, isReleaseAutomationPR } from "../lib/botDetection";
 import { dispatchScan } from "../lib/queue";
-import { deferScan } from "../lib/settle";
+import { deferScan, settleSeconds } from "../lib/settle";
 import { isLapsedSubscription } from "../lib/entitlement";
 import { prCoverage } from "../lib/prComment";
 import { matchesSkipLabel, skipRuleFor, withoutIgnored } from "../lib/repoSettings";
@@ -71,6 +71,17 @@ function failCheck(
       console.error("[PR] postIncompleteCheckRun failed:", (err as Error).message);
     }
   })();
+}
+
+/** Shows the check as waiting on Pro, where merging needs it. Awaited, so it can't land after the result. */
+async function showWaiting(input: PRScanInput, org: Org | undefined, stage: "settling" | "starting"): Promise<void> {
+  try {
+    const resolved = org === undefined ? await getOrgByInstallationId(input.installationId) : org;
+    if (resolved?.plan !== "pro" || !hasRequiredCheck(resolved)) return;
+    await postCheckProgress(input.repo.fullName, input.headSha, input.installationId, stage);
+  } catch (err) {
+    console.error("[PR] postCheckProgress failed:", (err as Error).message);
+  }
 }
 
 const SCAN_ACTIONS = ["opened", "synchronize", "reopened", "ready_for_review"];
@@ -269,7 +280,9 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
   }
 
   // More pushes often follow within seconds; wait for the last one and scan them together.
-  if (action === "synchronize" && (await deferScan(input))) return;
+  const mayHold = action === "synchronize";
+  await showWaiting(input, known, mayHold && settleSeconds() > 0 ? "settling" : "starting");
+  if (mayHold && (await deferScan(input))) return;
 
   try {
     await startPRScan(input, known);

@@ -3,7 +3,10 @@ const startPRScan = jest.fn();
 jest.mock("../queue", () => ({
   createQueue: jest.fn(() => ({add, on: jest.fn(), process: jest.fn()})),
 }));
-jest.mock("../github", () => ({getPullRequest: jest.fn()}));
+jest.mock("../github", () => ({
+  getPullRequest: jest.fn(),
+  cancelWaitingCheck: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../db/queries", () => ({
   scanExistsForCommit: jest.fn().mockResolvedValue(false),
   releaseWebhookKey: jest.fn(),
@@ -15,7 +18,7 @@ jest.mock("../../webhooks/pullRequest", () => ({
 }));
 
 import {releaseWebhookKey, scanExistsForCommit} from "../../db/queries";
-import {getPullRequest} from "../github";
+import {cancelWaitingCheck, getPullRequest} from "../github";
 import {deferScan, settlePush, settleSeconds, startSettleQueue} from "../settle";
 
 const input = {
@@ -49,6 +52,7 @@ it("scans only the PR's latest commit, once", async () => {
   await settlePush(input);
   expect(startPRScan).not.toHaveBeenCalled();
   expect(releaseWebhookKey).toHaveBeenCalledWith("pr-commit:5:new");
+  expect(cancelWaitingCheck).toHaveBeenCalledWith("acme/app", "new", 42, "superseded");
 
   (getPullRequest as jest.Mock).mockResolvedValue({headSha: "new", baseSha: "b"});
   (scanExistsForCommit as jest.Mock).mockResolvedValueOnce(true);
@@ -58,6 +62,7 @@ it("scans only the PR's latest commit, once", async () => {
   await settlePush(input);
   expect(startPRScan).toHaveBeenCalledWith(input);
   expect(releaseWebhookKey).toHaveBeenCalledTimes(1);
+  expect(cancelWaitingCheck).toHaveBeenCalledTimes(1);
 });
 
 it("frees the commit when the PR went back to draft, so marking it ready scans it", async () => {
@@ -65,6 +70,7 @@ it("frees the commit when the PR went back to draft, so marking it ready scans i
   await settlePush(input);
   expect(startPRScan).not.toHaveBeenCalled();
   expect(releaseWebhookKey).toHaveBeenCalledWith("pr-commit:5:new");
+  expect(cancelWaitingCheck).toHaveBeenCalledWith("acme/app", "new", 42, "draft");
 });
 
 it("reads the window from the environment", () => {

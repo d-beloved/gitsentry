@@ -42,13 +42,14 @@ function builder(table: string): unknown {
 jest.mock("../../db/client", () => ({
   supabase: {from: (table: string) => builder(table)},
 }));
+jest.mock("../../lib/branchProtection", () => ({protectRepo: jest.fn().mockResolvedValue(undefined)}));
 jest.mock("../../lib/github", () => ({
-  setupBranchProtection: jest.fn().mockResolvedValue("trunk"),
   removeBranchProtection: jest.fn().mockResolvedValue(undefined),
 }));
 
 import {handleInstallationRepositories} from "../installationRepositories";
-import {setupBranchProtection} from "../../lib/github";
+import {protectRepo} from "../../lib/branchProtection";
+import {removeBranchProtection} from "../../lib/github";
 
 const DAY = 86_400_000;
 
@@ -106,11 +107,22 @@ describe("installation_repositories added", () => {
     });
 
     expect(find("repos", "upsert")).toHaveLength(1);
-    expect(setupBranchProtection).toHaveBeenCalledWith("acme-org/new", 77);
-    // Saved so the check comes off the same branch on removal or downgrade.
-    const saved = find("repos", "update")[0];
-    expect(argsOf(saved, "update")).toEqual([{default_branch: "trunk"}]);
-    expect(argsOf(saved, "eq")).toEqual(["full_name", "acme-org/new"]);
+    expect(protectRepo).toHaveBeenCalledWith("acme-org/new", 77);
+  });
+
+  it("removes the check from every branch we protected when a repo is removed", async () => {
+    orgPlan = "pro";
+    existingRepos = [{
+      full_name: "acme-org/api", default_branch: "trunk", protected_branches: {dev: true, staging: null, prod: "off"},
+    }] as never;
+
+    await handleInstallationRepositories({
+      action: "removed",
+      installation: {id: 77},
+      repositories_removed: [{id: 111, full_name: "acme-org/api"}],
+    });
+
+    expect((removeBranchProtection as jest.Mock).mock.calls.map(([, branch]) => branch)).toEqual(["trunk", "dev", "staging"]);
   });
 });
 

@@ -362,6 +362,30 @@ export async function saveDefaultBranch(repoFullName: string, branch: string): P
   if (error) throw new Error(`saveDefaultBranch: ${error.message}`);
 }
 
+/** Branch → whether we created its GitHub rule (null = unknown), or "off" when the team turned it off. */
+export type ProtectedBranches = Record<string, boolean | null | "off">;
+
+export async function getProtectedBranches(repoFullName: string): Promise<ProtectedBranches> {
+  const {data, error} = await supabase
+    .from("repos")
+    .select("protected_branches")
+    .eq("full_name", repoFullName)
+    .is("removed_at", null)
+    .maybeSingle();
+  if (error) throw new Error(`getProtectedBranches: ${error.message}`);
+  if (!data) throw new Error("getProtectedBranches: repo not found");
+  return (data as {protected_branches: ProtectedBranches | null}).protected_branches ?? {};
+}
+
+export async function saveProtectedBranches(repoFullName: string, branches: ProtectedBranches): Promise<void> {
+  const {error} = await supabase
+    .from("repos")
+    .update({protected_branches: branches})
+    .eq("full_name", repoFullName)
+    .is("removed_at", null);
+  if (error) throw new Error(`saveProtectedBranches: ${error.message}`);
+}
+
 /** Scans whose findings stand: those that ran, and repeats answered from an earlier scan. */
 const ANSWERED_SCAN = "status.eq.complete,failure_reason.eq.already_scanned";
 

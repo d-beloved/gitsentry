@@ -15,10 +15,10 @@ const finding = {
 beforeEach(() => {
   process.env.GITHUB_APP_ID = "1";
   process.env.GITHUB_APP_PRIVATE_KEY = "a2V5";
-  mockRequest.mockReset().mockResolvedValue({data: {}});
+  mockRequest.mockReset().mockResolvedValue({data: {check_runs: []}});
 });
 
-const posted = () => mockRequest.mock.calls[0][1];
+const posted = () => mockRequest.mock.calls.find(([route]) => route.startsWith("POST "))![1];
 
 describe("postCheckRun on a partly read PR", () => {
   it("is neutral, not green, when the files read were clean", async () => {
