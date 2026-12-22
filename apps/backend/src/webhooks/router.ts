@@ -48,26 +48,39 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
 
   console.log(`[webhook] event=${event} delivery=${delivery}`);
 
+  await processDelivery(event, delivery, req.body);
+});
+
+/** Handles one delivery at most once, whether GitHub reached us or we fetched it from its log. */
+export async function processDelivery(
+  event: string,
+  delivery: string | undefined,
+  payload: Record<string, unknown> | (() => Promise<Record<string, unknown> | null>),
+): Promise<boolean> {
   // GitHub retries and manual redeliveries reuse the delivery ID.
   const claimKey = delivery ? `delivery:${delivery}` : null;
   if (claimKey && !(await claimWebhookKey(claimKey))) {
     console.log(`[webhook] Skipping repeated delivery ${delivery}`);
-    return;
+    return false;
   }
 
   try {
-    if (event === "pull_request") await handlePR(req.body);
-    if (event === "check_run") await handleCheckRun(req.body);
-    if (event === "installation") await handleInstallation(req.body);
-    if (event === "installation_repositories") await handleInstallationRepositories(req.body);
-    if (event === "repository") await handleRepository(req.body);
-    if (event === "github_app_authorization") await handleGithubAppAuthorization(req.body);
-    if (event === "issue_comment") await handleIssueComment(req.body);
+    const body = typeof payload === "function" ? await payload() : payload;
+    if (!body) return false;
+    if (event === "pull_request") await handlePR(body);
+    if (event === "check_run") await handleCheckRun(body);
+    if (event === "installation") await handleInstallation(body);
+    if (event === "installation_repositories") await handleInstallationRepositories(body);
+    if (event === "repository") await handleRepository(body);
+    if (event === "github_app_authorization") await handleGithubAppAuthorization(body);
+    if (event === "issue_comment") await handleIssueComment(body);
+    return true;
   } catch (err) {
     console.error(`[webhook] error processing event=${event} delivery=${delivery}:`, err);
     // Freed so a manual redelivery from GitHub can retry it.
     if (claimKey) await releaseWebhookKey(claimKey);
+    return false;
   }
-});
+}
 
 export default router;
