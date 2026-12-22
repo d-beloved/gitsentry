@@ -29,6 +29,7 @@ import {
   refundScanSlot,
   markScanStarted,
   getScanRefundState,
+  saveDefaultBranch,
 } from "../../db/queries";
 import { notifyIfNeeded, notifyScanFailure } from "../notifier";
 import { trackedElsewhere } from "../prComment";
@@ -286,10 +287,11 @@ export async function processScanJob(
 
     if (prNumber != null && commitSha && isPro) {
       // Lazy setup for repos installationRepositories never saw.
-      setupBranchProtection(repoFullName, branch ?? "main", installationId).catch(
-        (err: Error) =>
+      setupBranchProtection(repoFullName, installationId)
+        .then((protectedBranch) => saveDefaultBranch(repoFullName, protectedBranch))
+        .catch((err: Error) =>
           console.error("[worker] lazy branch protection setup failed:", err.message),
-      );
+        );
       postCheckRun(repoFullName, commitSha, findings, carried, installationId).catch((err: Error) =>
         console.error("[worker] check run failed:", err.message),
       );

@@ -43,7 +43,7 @@ jest.mock("../../db/client", () => ({
   supabase: {from: (table: string) => builder(table)},
 }));
 jest.mock("../../lib/github", () => ({
-  setupBranchProtection: jest.fn().mockResolvedValue(undefined),
+  setupBranchProtection: jest.fn().mockResolvedValue("trunk"),
   removeBranchProtection: jest.fn().mockResolvedValue(undefined),
 }));
 
@@ -106,7 +106,11 @@ describe("installation_repositories added", () => {
     });
 
     expect(find("repos", "upsert")).toHaveLength(1);
-    expect(setupBranchProtection).toHaveBeenCalledWith("acme-org/new", "main", 77);
+    expect(setupBranchProtection).toHaveBeenCalledWith("acme-org/new", 77);
+    // Saved so the check comes off the same branch on removal or downgrade.
+    const saved = find("repos", "update")[0];
+    expect(argsOf(saved, "update")).toEqual([{default_branch: "trunk"}]);
+    expect(argsOf(saved, "eq")).toEqual(["full_name", "acme-org/new"]);
   });
 });
 

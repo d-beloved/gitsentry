@@ -3,6 +3,7 @@ import {
   attachRepos,
   getOrgByInstallationId,
   removedRepoFields,
+  saveDefaultBranch,
   type InstalledRepo,
 } from "../db/queries";
 import { setupBranchProtection, removeBranchProtection } from "../lib/github";
@@ -41,13 +42,14 @@ export async function handleInstallationRepositories(
     if (org.plan === "pro") {
       await Promise.allSettled(
         repositoriesAdded.map((r) =>
-          setupBranchProtection(r.full_name as string, "main", installationId).catch(
-            (err: Error) =>
+          setupBranchProtection(r.full_name as string, installationId)
+            .then((branch) => saveDefaultBranch(r.full_name as string, branch))
+            .catch((err: Error) =>
               console.error(
                 `[installation_repositories] branch protection setup failed for ${r.full_name}:`,
                 err.message,
               ),
-          ),
+            ),
         ),
       );
     }
