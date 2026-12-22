@@ -2,12 +2,13 @@ jest.mock("../github", () => ({postPRReview: jest.fn().mockResolvedValue(555)}))
 jest.mock("../../db/queries", () => ({
   getFindingRefs: jest.fn(),
   getLatestPRCommentScan: jest.fn(),
+  getUnreadPaths: jest.fn().mockResolvedValue([]),
   getOpenPRFindings: jest.fn(),
 }));
 
 import {refreshPRComment, REFRESH_SUMMARY} from "../prComment";
 import {postPRReview} from "../github";
-import {getFindingRefs, getLatestPRCommentScan, getOpenPRFindings} from "../../db/queries";
+import {getFindingRefs, getLatestPRCommentScan, getOpenPRFindings, getUnreadPaths} from "../../db/queries";
 
 const target = {repoId: "r1", prNumber: 7, repoFullName: "acme/app", installationId: 42};
 const finding = (id: string, duplicate_of: string | null = null) =>
@@ -15,7 +16,7 @@ const finding = (id: string, duplicate_of: string | null = null) =>
 
 beforeEach(() => {
   jest.clearAllMocks();
-  (getLatestPRCommentScan as jest.Mock).mockResolvedValue({scanId: "s9", commentId: 555, status: "complete"});
+  (getLatestPRCommentScan as jest.Mock).mockResolvedValue({scanId: "s9", commentId: 555, answered: true});
   (getOpenPRFindings as jest.Mock).mockResolvedValue([]);
   (getFindingRefs as jest.Mock).mockResolvedValue(new Map());
 });
@@ -35,6 +36,14 @@ describe("refreshPRComment", () => {
     expect([...args[9]]).toEqual([["c1", "PR #3"]]);
   });
 
+  it("still says which files nobody has read", async () => {
+    (getUnreadPaths as jest.Mock).mockResolvedValueOnce(["src/big.ts"]);
+    await refreshPRComment(target);
+    expect((postPRReview as jest.Mock).mock.calls[0][8]).toMatchObject({
+      truncated: true, unreadPaths: ["src/big.ts"],
+    });
+  });
+
   it("doesn't list this PR's own superseded rows as tracked elsewhere", async () => {
     (getOpenPRFindings as jest.Mock).mockResolvedValue([finding("f1", "c1")]);
     (getFindingRefs as jest.Mock).mockResolvedValue(
@@ -48,7 +57,7 @@ describe("refreshPRComment", () => {
     (getLatestPRCommentScan as jest.Mock).mockResolvedValueOnce(null);
     await expect(refreshPRComment(target)).resolves.toBe(false);
 
-    (getLatestPRCommentScan as jest.Mock).mockResolvedValueOnce({scanId: "s9", commentId: 555, status: "skipped"});
+    (getLatestPRCommentScan as jest.Mock).mockResolvedValueOnce({scanId: "s9", commentId: 555, answered: false});
     await expect(refreshPRComment(target)).resolves.toBe(false);
 
     expect(getOpenPRFindings).not.toHaveBeenCalled();

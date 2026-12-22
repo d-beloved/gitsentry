@@ -13,6 +13,9 @@ jest.mock("../../db/queries", () => ({
   recordFailedAiUsage: jest.fn(),
   recordAiUsage: jest.fn(),
   scanQuotaAlreadyClaimed: jest.fn(),
+  getUnreadPaths: jest.fn().mockResolvedValue([]),
+  saveUnreadPaths: jest.fn().mockResolvedValue(undefined),
+  recordScannedChanges: jest.fn().mockResolvedValue(undefined),
   markScanQuotaClaimed: jest.fn(),
 }));
 jest.mock("../github", () => ({
@@ -31,7 +34,10 @@ jest.mock("../notifier", () => ({
   notifyScanFailure: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../securityContext", () => ({resolveSecurityContext: jest.fn()}));
-jest.mock("../differ", () => ({extractScannablePaths: jest.fn().mockReturnValue([])}));
+jest.mock("../differ", () => ({
+  extractScannablePaths: jest.fn().mockReturnValue([]),
+  fingerprintChanges: jest.fn().mockReturnValue([]),
+}));
 
 import type Bull from "bull";
 import processor from "../workers/scanWorker";

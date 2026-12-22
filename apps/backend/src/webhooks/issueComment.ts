@@ -5,7 +5,7 @@ import {
   tryClaimScan,
   markScanQuotaClaimed,
 } from "../db/queries";
-import {parseDiffStats, truncateDiff} from "../lib/differ";
+import {parseDiffStats, fitJobDiff} from "../lib/differ";
 import {dispatchScan} from "../lib/queue";
 import {manualScanBlockReason, releaseClaimedScanSlot} from "../lib/entitlement";
 
@@ -194,7 +194,7 @@ export async function handleIssueComment(
     scanId: scan.id,
     repoId: scan.repo_id,
     repoFullName,
-    diff: truncateDiff(diff),
+    ...fitJobDiff(diff),
     context: {
       repo: repoFullName,
       branch: prRef,
