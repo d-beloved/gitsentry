@@ -336,6 +336,15 @@ export async function saveScan(params: {
   return data as ScanRow;
 }
 
+/** Kept in step with GitHub, so a downgrade removes the check from the branch that has it. */
+export async function saveDefaultBranch(repoFullName: string, branch: string): Promise<void> {
+  const {error} = await supabase
+    .from("repos")
+    .update({default_branch: branch})
+    .eq("full_name", repoFullName);
+  if (error) throw new Error(`saveDefaultBranch: ${error.message}`);
+}
+
 export type ScanStatus = "complete" | "failed" | "skipped";
 
 // 'skipped' reasons are benign (intentionally not run); 'failed' reasons are real pipeline errors.

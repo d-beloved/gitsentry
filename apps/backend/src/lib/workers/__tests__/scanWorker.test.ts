@@ -11,7 +11,7 @@ jest.mock("../../github", () => ({
   postSkippedCheckRun: jest.fn().mockResolvedValue(undefined),
   postIncompleteCheckRun: jest.fn().mockResolvedValue(undefined),
   postSubscriptionPausedComment: jest.fn().mockResolvedValue(456),
-  setupBranchProtection: jest.fn().mockResolvedValue(undefined),
+  setupBranchProtection: jest.fn().mockResolvedValue("main"),
   // Real implementation: the check-run tests assert which orgs it admits.
   hasRequiredCheck: jest.requireActual("../../github").hasRequiredCheck,
 }));
@@ -39,6 +39,7 @@ jest.mock("../../../db/queries", () => ({
   refundScanSlot: jest.fn().mockResolvedValue(undefined),
   markScanStarted: jest.fn().mockResolvedValue(true),
   getScanRefundState: jest.fn().mockResolvedValue({quotaClaimed: false, creditRefunded: false}),
+  saveDefaultBranch: jest.fn().mockResolvedValue(undefined),
 }));
 
 import { processScanJob } from "../scanWorker";
@@ -55,6 +56,7 @@ import {
   getOpenPRFindings,
   saveFindings,
   getFindingRefs,
+  saveDefaultBranch,
 } from "../../../db/queries";
 import {
   postPRReview,
@@ -62,6 +64,7 @@ import {
   postSkippedCheckRun,
   postIncompleteCheckRun,
   postSubscriptionPausedComment,
+  setupBranchProtection,
 } from "../../github";
 import { notifyScanFailure, notifyIfNeeded } from "../../notifier";
 
@@ -505,5 +508,24 @@ describe("processScanJob — issues already on record", () => {
 
     const trackedIn = (postPRReview as jest.Mock).mock.calls[0][9];
     expect([...trackedIn]).toEqual([["f-pr3", "PR #3"]]);
+  });
+});
+
+describe("processScanJob — merge block", () => {
+  it("never puts it on the PR's own branch", async () => {
+    (getOrgByRepoId as jest.Mock).mockResolvedValue({
+      id: "org-1", plan: "pro", subscription_status: "active", scan_month: "2026-07",
+    });
+    (tryClaimScan as jest.Mock).mockResolvedValue(true);
+    (analyzeCode as jest.Mock).mockResolvedValue({
+      issues: [], tokensIn: 1, tokensOut: 1, modelName: "test-model",
+    });
+    (setupBranchProtection as jest.Mock).mockResolvedValue("trunk");
+
+    await processScanJob(baseJob);
+    await new Promise(setImmediate);
+
+    expect(setupBranchProtection).toHaveBeenCalledWith("acme/app", 42);
+    expect(saveDefaultBranch).toHaveBeenCalledWith("acme/app", "trunk");
   });
 });

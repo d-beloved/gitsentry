@@ -508,14 +508,18 @@ export async function postIncompleteCheckRun(
 
 const CHECK_NAME = "Gitsentry Security Scan";
 
-/** Adds our required check without disturbing existing protection; creates minimal protection if none. */
+/**
+ * Requires our check on the default branch, keeping any existing protection. Returns that branch.
+ * Never a PR's own branch: protection stops it being force-pushed or deleted.
+ */
 export async function setupBranchProtection(
   repoFullName: string,
-  branch: string,
   installationId: number,
-): Promise<void> {
+): Promise<string> {
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
+  const {data: details} = await octokit.request("GET /repos/{owner}/{repo}", {owner, repo});
+  const branch = details.default_branch;
 
   let hasExistingProtection = false;
   let existingContexts: string[] = [];
@@ -527,12 +531,13 @@ export async function setupBranchProtection(
     );
     hasExistingProtection = true;
     existingContexts = data.required_status_checks?.contexts ?? [];
-  } catch {
-    // 404 = no protection yet.
+  } catch (err) {
+    // Only a 404 means unprotected; on any other error the PUT below could replace the repo's own rules.
+    if ((err as {status?: number}).status !== 404) throw err;
   }
 
   if (hasExistingProtection) {
-    if (existingContexts.includes(CHECK_NAME)) return;
+    if (existingContexts.includes(CHECK_NAME)) return branch;
     await octokit.request(
       "POST /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks/contexts",
       {owner, repo, branch, contexts: [CHECK_NAME]},
@@ -551,6 +556,7 @@ export async function setupBranchProtection(
       },
     );
   }
+  return branch;
 }
 
 export async function postSyncSkipComment(
