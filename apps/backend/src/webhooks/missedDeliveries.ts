@@ -12,7 +12,11 @@ const OVERLAP_MS = 10 * MINUTE;
 // Install events are left out: a stale one could undo a newer one.
 const MAX_AGE_MS: Record<string, number> = {pull_request: 3 * 24 * 60 * MINUTE, issue_comment: 60 * MINUTE};
 
+// A failed one is tried again each pass, even after the log has moved on.
+const MAX_TRIES = 10;
+
 let readUntil = 0;
+const failed = new Map<string, {delivery: HookDelivery; tries: number}>();
 
 function wasMissed(d: HookDelivery, now: number): boolean {
   const delivered = d.status_code >= 200 && d.status_code < 300;
@@ -50,10 +54,18 @@ export async function recoverMissedDeliveries(now = Date.now()): Promise<number>
     cursor = recent.length === deliveries.length ? next : undefined;
   } while (cursor);
 
+  const found = new Set(missed.map((d) => d.guid));
+  const retries = [...failed.values()].map((f) => f.delivery).filter((d) => !found.has(d.guid));
+
   let recovered = 0;
   // Oldest first, the order GitHub sent them in.
-  for (const d of missed.reverse()) {
-    if (await processDelivery(d.event, d.guid, () => currentPayload(d))) {
+  for (const d of [...retries, ...missed.reverse()]) {
+    const tries = failed.get(d.guid)?.tries ?? 0;
+    if (tries >= MAX_TRIES) continue;
+    const result = await processDelivery(d.event, d.guid, () => currentPayload(d));
+    if (result === "failed") failed.set(d.guid, {delivery: d, tries: tries + 1});
+    else failed.delete(d.guid);
+    if (result === "handled") {
       recovered++;
       console.warn(`[recovery] Handled missed ${d.event} ${d.guid} (GitHub got ${d.status_code})`);
     }

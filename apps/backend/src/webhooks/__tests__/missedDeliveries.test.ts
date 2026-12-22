@@ -22,7 +22,7 @@ const minutesAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
 
 let id = 0;
 const delivery = (over: Record<string, unknown> = {}) => ({
-  id: ++id, guid: `g-${id}`, delivered_at: minutesAgo(5), status_code: 403, event: "pull_request", action: "opened", ...over,
+  id: String(++id), guid: `g-${id}`, delivered_at: minutesAgo(5), status_code: 403, event: "pull_request", action: "opened", ...over,
 });
 const log = (...deliveries: unknown[]) => github.listHookDeliveries.mockResolvedValue({deliveries});
 
@@ -103,6 +103,24 @@ describe("recoverMissedDeliveries", () => {
     log(delivery());
     await expect(recover(NOW)).resolves.toBe(0);
     await expect(recover(NOW + 60_000)).resolves.toBe(1);
+  });
+
+  it("keeps trying a failed one after the log has moved on, then gives up", async () => {
+    github.getHookPayload.mockRejectedValue(new Error("down"));
+    log(delivery());
+    await recover(NOW);
+    log();
+    for (let m = 1; m <= 20; m++) await recover(NOW + m * 60_000);
+    expect(github.getHookPayload).toHaveBeenCalledTimes(10);
+  });
+
+  it("recovers a failed one on a later try", async () => {
+    github.getHookPayload.mockRejectedValueOnce(new Error("down"));
+    log(delivery());
+    await expect(recover(NOW)).resolves.toBe(0);
+    log();
+    await expect(recover(NOW + 30 * 60_000)).resolves.toBe(1);
+    await expect(recover(NOW + 31 * 60_000)).resolves.toBe(0);
   });
 
   it("reads back three days at first, then only what is new, oldest first", async () => {
