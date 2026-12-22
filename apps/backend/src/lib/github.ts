@@ -132,6 +132,29 @@ export async function getPullRequestPayload(
   return data as unknown as Record<string, unknown>;
 }
 
+/** An open PR as GitHub lists it: the same shape a webhook sends. */
+export interface OpenPR extends Record<string, unknown> {
+  number: number;
+  draft?: boolean;
+  updated_at: string;
+  user: {login: string; type: string} | null;
+  head: {sha: string; ref: string};
+  base: {ref: string; repo: {id: number; full_name: string} & Record<string, unknown>};
+}
+
+export async function listOpenPRs(repoFullName: string, installationId: number): Promise<OpenPR[]> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const open: OpenPR[] = [];
+  for (let page = 1; ; page++) {
+    const {data} = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
+      owner, repo, state: "open", per_page: 100, page,
+    });
+    open.push(...(data as unknown as OpenPR[]));
+    if (data.length < 100) return open;
+  }
+}
+
 export async function getIncrementalDiff(
   repoFullName: string,
   baseSha: string,
@@ -520,6 +543,14 @@ async function listCheckRuns({octokit, owner, repo}: RepoRef, headSha: string) {
   return data.check_runs;
 }
 
+/** Whether we answered this commit, or are about to. A cancelled check still blocks, so it doesn't count. */
+export async function hasCheckRun(repoFullName: string, headSha: string, installationId: number): Promise<boolean> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const runs = await listCheckRuns({octokit, owner, repo}, headSha);
+  return runs.some((run) => run.conclusion !== "cancelled");
+}
+
 /** Turns the waiting check into the result. One left waiting would block the PR for good. */
 async function finishCheckRun(
   ref: RepoRef,
@@ -640,6 +671,7 @@ export type SkippedScanReason =
   | "skipped_branch"
   | "skipped_label"
   | "ignored_paths"
+  | "inactive_pr"
   | "quota_exceeded"
   | "subscription_inactive"
   | "no_org";
@@ -680,6 +712,12 @@ const SKIP_COPY: Record<SkippedScanReason, {title: string; summary: string}> = {
     summary:
       "Every changed file is in a path this repo ignores, so they were checked for leaked " +
       "secrets only. None were found, and no scan was used.",
+  },
+  inactive_pr: {
+    title: "Not scanned: inactive PR",
+    summary:
+      "This PR was already open when this check became required, and had no activity for two weeks, " +
+      "so it was **not scanned for security issues**. Push a commit or comment `/gitsentry scan` to scan it.",
   },
   quota_exceeded: {
     title: "Monthly scan limit reached",
@@ -829,6 +867,28 @@ export async function protectBranch(
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
   return requireCheck({octokit, owner, repo}, branch);
+}
+
+/** Whether the branch requires our check, by branch protection or by a ruleset. */
+export async function requiresOurCheck(repoFullName: string, branch: string, installationId: number): Promise<boolean> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const {data} = await octokit.request("GET /repos/{owner}/{repo}/branches/{branch}", {owner, repo, branch});
+  if (data.protection?.required_status_checks?.contexts?.includes(CHECK_NAME)) return true;
+  try {
+    const {data: rules} = await octokit.request("GET /repos/{owner}/{repo}/rules/branches/{branch}", {
+      owner, repo, branch, per_page: 100,
+    });
+    return rules.some(
+      (rule) =>
+        rule.type === "required_status_checks" &&
+        !!rule.parameters?.required_status_checks.some((check) => check.context === CHECK_NAME),
+    );
+  } catch (err) {
+    // Some GitHub plans have no rulesets.
+    if ([403, 404].includes((err as {status?: number}).status ?? 0)) return false;
+    throw err;
+  }
 }
 
 /** Which of these branches exist in the repo. */

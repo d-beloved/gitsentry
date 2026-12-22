@@ -317,6 +317,24 @@ async function getPRChanges(
   return {diff: await getDiff(repo.fullName, prNumber, installationId), incremental: false};
 }
 
+/** Posts what we already know about a PR as this commit's check. */
+export async function postStoredResult(
+  target: {fullName: string; headSha: string; installationId: number; repoId: string; prNumber: number},
+  onlyIfOpen = false,
+): Promise<boolean> {
+  const {fullName, headSha, installationId, repoId, prNumber} = target;
+  const [found, unread, settings] = await Promise.all([
+    getOpenPRFindings(repoId, prNumber),
+    getUnreadPaths(repoId, prNumber),
+    getScanSettings({id: repoId}),
+  ]);
+  const open = withoutIgnored(settings, found);
+  if (onlyIfOpen && !open.length && !unread.length) return false;
+
+  await postCheckRun(fullName, headSha, [], open, installationId, prCoverage(unread), settings.blockOn);
+  return true;
+}
+
 /** A push with nothing to scan must not clear issues, or unread files, left from earlier ones. */
 async function reportStillOpen(input: PRScanInput, org: Org | undefined): Promise<boolean> {
   const {repo, prNumber, headSha, installationId} = input;
@@ -325,16 +343,7 @@ async function reportStillOpen(input: PRScanInput, org: Org | undefined): Promis
 
   const repoId = await getRepoIdByFullName(repo.fullName);
   if (!repoId) return false;
-  const [found, unread, settings] = await Promise.all([
-    getOpenPRFindings(repoId, prNumber),
-    getUnreadPaths(repoId, prNumber),
-    getScanSettings({id: repoId}),
-  ]);
-  const open = withoutIgnored(settings, found);
-  if (!open.length && !unread.length) return false;
-
-  await postCheckRun(repo.fullName, headSha, [], open, installationId, prCoverage(unread), settings.blockOn);
-  return true;
+  return postStoredResult({fullName: repo.fullName, headSha, installationId, repoId, prNumber}, true);
 }
 
 /** `org` undefined = not fetched yet. */
