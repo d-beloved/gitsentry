@@ -267,6 +267,52 @@ export async function scanExistsForCommit(
   return !!data?.length;
 }
 
+export interface CommitScan {
+  repo_id: string;
+  trigger_ref: string;
+  status: string;
+  failure_reason: string | null;
+}
+
+/** The commit's PR scans, newest first. */
+export async function getScansForCommit(repoFullName: string, commitSha: string): Promise<CommitScan[]> {
+  const {data, error} = await supabase
+    .from("scans")
+    .select("repo_id, trigger_ref, status, failure_reason, repos!scans_repo_id_fkey!inner(full_name)")
+    .eq("repos.full_name", repoFullName)
+    .eq("trigger_type", "pull_request")
+    .eq("commit_sha", commitSha)
+    .order("created_at", {ascending: false});
+  if (error) throw new Error(`getScansForCommit: ${error.message}`);
+  return (data ?? []) as unknown as CommitScan[];
+}
+
+export interface InstalledRepoPlan {
+  id: string;
+  full_name: string;
+  installation_id: number;
+  org: {plan: string | null; subscription_status: string | null};
+}
+
+/** Every repo the app is installed on, with its org's plan. */
+export async function getInstalledRepos(pageSize = 1000): Promise<InstalledRepoPlan[]> {
+  const repos: InstalledRepoPlan[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const {data, error} = await supabase
+      .from("repos")
+      .select("id, full_name, installation_id, org:orgs!inner(plan, subscription_status)")
+      .eq("is_active", true)
+      .is("removed_at", null)
+      .not("installation_id", "is", null)
+      .order("id", {ascending: true})
+      .range(from, from + pageSize - 1);
+    if (error) throw new Error(`getInstalledRepos: ${error.message}`);
+    const page = (data ?? []) as unknown as InstalledRepoPlan[];
+    repos.push(...page);
+    if (page.length < pageSize) return repos;
+  }
+}
+
 /** True if this call took the key; false if another delivery already holds it. */
 export async function claimWebhookKey(key: string): Promise<boolean> {
   const {error} = await supabase.from("webhook_claims").insert({key});
