@@ -9,8 +9,7 @@ import {
 import {parseDiffStats, fitJobDiff} from "../lib/differ";
 import {dispatchScan} from "../lib/queue";
 import {manualScanBlockReason, releaseClaimedScanSlot} from "../lib/entitlement";
-
-const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
+import {scanLimitFor} from "../lib/scanLimit";
 
 export async function handleIssueComment(
   payload: Record<string, unknown>,
@@ -77,7 +76,7 @@ export async function handleIssueComment(
     return;
   }
 
-  const scanLimit = SCAN_LIMITS[plan] ?? SCAN_LIMITS.free;
+  const scanLimit = scanLimitFor(org);
   const claimed = org
     ? await tryClaimScan(
         org.id, scanLimit, plan, org.scan_month ?? null,

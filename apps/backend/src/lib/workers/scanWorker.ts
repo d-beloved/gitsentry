@@ -45,9 +45,8 @@ import { notifyIfNeeded, notifyScanFailure } from "../notifier";
 import { prCoverage, trackedElsewhere } from "../prComment";
 import { isLapsedSubscription, releaseClaimedScanSlot } from "../entitlement";
 import {protectRepo} from "../branchProtection";
+import {scanLimitFor} from "../scanLimit";
 import type { AIAnalysisResult, ScanJobData, Finding } from "../../../../../packages/scanner-contract/types";
-
-const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([
@@ -249,7 +248,7 @@ export async function processScanJob(
     const isPro =
       org?.plan === "pro" &&
       (org?.subscription_status === "active" || org?.subscription_status == null);
-    const scanLimit = SCAN_LIMITS[org?.plan ?? "free"] ?? SCAN_LIMITS.free;
+    const scanLimit = scanLimitFor(org);
 
     // Lapsed: record an explicit skip (never "clean"), no credit claimed.
     if (!quotaAlreadyClaimed && org && isLapsedSubscription(org)) {

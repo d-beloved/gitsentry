@@ -90,6 +90,18 @@ describe("POST /api/rescan", () => {
     expect(refundScanSlot).not.toHaveBeenCalled();
   });
 
+  it("claims against the plan limit plus given scans", async () => {
+    const month = new Date().toISOString().slice(0, 7);
+    (getOrgByRepoId as jest.Mock).mockResolvedValue({
+      ...STARTER, paddle_subscription_id: null, scan_month: month, scan_count_month: 52, bonus_scans: 20, bonus_scans_month: month,
+    });
+
+    const res = await rescan();
+
+    expect(tryClaimScan).toHaveBeenCalledWith("org-1", 70, "starter", month, false);
+    expect(await res.json()).toMatchObject({remaining: 17});
+  });
+
   it("refuses a private repo on the free plan before claiming quota", async () => {
     (getOrgByRepoId as jest.Mock).mockResolvedValue(FREE);
     (getRepoRow as jest.Mock).mockResolvedValue({github_id: 555, full_name: "acme/app", org_id: "org-1", is_private: true});
