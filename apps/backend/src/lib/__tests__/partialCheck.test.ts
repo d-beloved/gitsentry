@@ -39,6 +39,30 @@ describe("postCheckRun on a partly read PR", () => {
   });
 });
 
+describe("postCheckRun when only critical and high block", () => {
+  const low = {...finding, severity: "low", file_path: "b.ts"} as Finding;
+
+  it("is neutral with the issues listed as warnings when none of them block", async () => {
+    await postCheckRun("acme/app", "sha", [low], [], 1, undefined, "high");
+    expect(posted().conclusion).toBe("neutral");
+    expect(posted().output.title).toMatch(/^1 warning: /);
+    expect(posted().output.summary).toContain("b.ts:1");
+    expect(posted().output.summary).not.toContain("before merging:");
+  });
+
+  it("fails on a high issue and lists the rest separately", async () => {
+    await postCheckRun("acme/app", "sha", [low], [finding], 1, undefined, "high");
+    expect(posted().conclusion).toBe("failure");
+    expect(posted().output.title).toMatch(/^1 security issue found: .*, plus 1 warning$/);
+    expect(posted().output.summary).toMatch(/before merging:[^]*a\.ts:1[^]*Warnings[^]*b\.ts:1/);
+  });
+
+  it("fails on any issue by default", async () => {
+    await postCheckRun("acme/app", "sha", [low], [], 1);
+    expect(posted().conclusion).toBe("failure");
+  });
+});
+
 it("never calls a partly read PR clean in the comment", () => {
   const body = formatReviewBody([], [], "", "scan-abc12345", false, partial);
   expect(body).toContain("Partial scan");

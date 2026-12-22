@@ -18,6 +18,7 @@ jest.mock("../../db/queries", () => ({
   getLastPRScanResult: jest.fn().mockResolvedValue(null),
   getOpenPRFindings: jest.fn().mockResolvedValue([]),
   getUnreadPaths: jest.fn().mockResolvedValue([]),
+  getScanSettings: jest.fn(),
   getPreviousPRCommentId: jest.fn().mockResolvedValue(null),
   updateScanCommentId: jest.fn().mockResolvedValue(undefined),
   getRepoIdByFullName: jest.fn().mockResolvedValue("repo-1"),
@@ -31,9 +32,10 @@ jest.mock("../../lib/settle", () => ({deferScan: jest.fn().mockResolvedValue(fal
 
 import { handlePR } from "../pullRequest";
 import { getDiff, getIncrementalDiff, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
-import { getOrgByInstallationId, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
+import { getOrgByInstallationId, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getScanSettings, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
 import { dispatchScan } from "../../lib/queue";
 import { deferScan } from "../../lib/settle";
+import { DEFAULT_SCAN_SETTINGS } from "../../lib/repoSettings";
 
 const PRO = {id: "org-1", plan: "pro", subscription_status: "active"};
 const FREE = {id: "org-1", plan: "free", subscription_status: "active"};
@@ -58,7 +60,7 @@ const LOCKFILE_DIFF = [
   '+  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"',
 ].join("\n");
 
-function payload(over: {login?: string; type?: string; title?: string; ref?: string; action?: string; private?: boolean; draft?: boolean} = {}): Record<string, unknown> {
+function payload(over: {login?: string; type?: string; title?: string; ref?: string; action?: string; private?: boolean; draft?: boolean; base?: string; labels?: string[]} = {}): Record<string, unknown> {
   return {
     action: over.action ?? "opened",
     pull_request: {
@@ -67,6 +69,8 @@ function payload(over: {login?: string; type?: string; title?: string; ref?: str
       title: over.title ?? "Add token check",
       user: {login: over.login ?? "dev", type: over.type ?? "User"},
       head: {sha: "abc1234", ref: over.ref ?? "feat/x"},
+      base: {ref: over.base ?? "main"},
+      labels: (over.labels ?? []).map((name) => ({name})),
     },
     repository: {
       id: 555,
@@ -85,6 +89,7 @@ beforeEach(() => {
   (scanExistsForCommit as jest.Mock).mockResolvedValue(false);
   (getOrgByInstallationId as jest.Mock).mockResolvedValue(PRO);
   (getDiff as jest.Mock).mockResolvedValue(CODE_DIFF);
+  (getScanSettings as jest.Mock).mockResolvedValue(DEFAULT_SCAN_SETTINGS);
 });
 
 afterEach(() => {
@@ -287,7 +292,7 @@ describe("handlePR — a push with nothing to scan", () => {
     (getOpenPRFindings as jest.Mock).mockResolvedValue([issue]);
     await handlePR(push());
     await flush();
-    expect(postCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", [], [issue], 42, undefined);
+    expect(postCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", [], [issue], 42, undefined, "any");
     expect(postSkippedCheckRun).not.toHaveBeenCalled();
   });
 
@@ -339,5 +344,58 @@ describe("handlePR — drafts", () => {
     (getIncrementalDiff as jest.Mock).mockResolvedValue(CODE_DIFF);
     await handlePR(payload({action: "ready_for_review"}));
     expect(getIncrementalDiff).toHaveBeenCalledWith("acme/app", "last111", "abc1234", 42);
+  });
+});
+
+describe("handlePR — repo skip rules", () => {
+  const OPEN = {id: "f1", severity: "high", category: "xss", file_path: "src/api.ts", line_number: 1};
+  beforeEach(() => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([]);
+    (getScanSettings as jest.Mock).mockResolvedValue({
+      ...DEFAULT_SCAN_SETTINGS, skipTargetBranches: ["release/*"], skipLabels: ["No Scan"],
+    });
+  });
+
+  it.each([
+    ["target branch", {base: "release/1.2"}, "skipped_branch"],
+    ["label, ignoring case", {labels: ["no scan"]}, "skipped_label"],
+  ])("skips by %s and frees the commit for a later scan", async (_name, over, reason) => {
+    await handlePR(payload(over));
+    await flush();
+
+    expect(dispatchScan).not.toHaveBeenCalled();
+    expect(postSkippedCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", 42, reason);
+    expect(releaseWebhookKey).toHaveBeenCalledWith("pr-commit:555:abc1234");
+  });
+
+  it("scans a PR that matches no rule", async () => {
+    await handlePR(payload({labels: ["bug"]}));
+    expect(dispatchScan).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the check failing when the skipped PR already has open issues", async () => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([OPEN]);
+
+    await handlePR(payload({labels: ["no scan"], action: "synchronize"}));
+    await flush();
+
+    expect((postCheckRun as jest.Mock).mock.calls[0][3]).toEqual([OPEN]);
+    expect(postSkippedCheckRun).not.toHaveBeenCalled();
+  });
+
+  it("scans once the skip label is removed, and ignores other labels", async () => {
+    await handlePR({...payload({action: "unlabeled"}), label: {name: "bug"}});
+    expect(dispatchScan).not.toHaveBeenCalled();
+
+    await handlePR({...payload({action: "unlabeled"}), label: {name: "no scan"}});
+    expect(dispatchScan).toHaveBeenCalledTimes(1);
+  });
+
+  it("scans when the PR is moved off a skipped branch, but not on a title edit", async () => {
+    await handlePR({...payload({action: "edited"}), changes: {title: {from: "x"}}});
+    expect(dispatchScan).not.toHaveBeenCalled();
+
+    await handlePR({...payload({action: "edited"}), changes: {base: {ref: {from: "release/1.2"}}}});
+    expect(dispatchScan).toHaveBeenCalledTimes(1);
   });
 });

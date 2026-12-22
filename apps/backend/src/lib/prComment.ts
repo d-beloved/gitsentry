@@ -3,9 +3,11 @@ import {
   getFindingRefs,
   getLatestPRCommentScan,
   getOpenPRFindings,
+  getScanSettings,
   getUnreadPaths,
   type PRCommentTarget,
 } from "../db/queries";
+import {withoutIgnored} from "./repoSettings";
 import type {Finding, ScanCoverage} from "../../../../packages/scanner-contract/types";
 
 function refLabel(ref: {trigger_type: string; trigger_ref: string}): string {
@@ -42,7 +44,8 @@ export async function refreshPRComment(target: PRCommentTarget): Promise<boolean
   const current = await getLatestPRCommentScan(target.repoId, target.prNumber);
   if (!current?.answered) return false;
 
-  const open = await getOpenPRFindings(target.repoId, target.prNumber);
+  const settings = await getScanSettings({id: target.repoId});
+  const open = withoutIgnored(settings, await getOpenPRFindings(target.repoId, target.prNumber));
   const trackedIn = await trackedElsewhere(open, target.prNumber);
   const unread = await getUnreadPaths(target.repoId, target.prNumber);
 

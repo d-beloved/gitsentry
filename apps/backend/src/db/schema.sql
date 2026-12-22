@@ -261,6 +261,8 @@ ALTER TABLE repos ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ;
 ALTER TABLE repos ADD COLUMN IF NOT EXISTS purge_after TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_repos_purge_after ON repos(purge_after) WHERE purge_after IS NOT NULL;
 ALTER TABLE repos ADD COLUMN IF NOT EXISTS default_branch   TEXT DEFAULT 'main';
+-- What blocks a merge, ignored paths and PR skip rules. NULL = defaults.
+ALTER TABLE repos ADD COLUMN IF NOT EXISTS scan_settings JSONB;
 
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS paddle_customer_id       TEXT;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS paddle_subscription_id   TEXT;

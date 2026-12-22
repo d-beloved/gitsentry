@@ -2,6 +2,7 @@ import {supabase} from "./client";
 import {countBySeverity} from "../lib/scorer";
 import {effectiveQuotaPeriod} from "../lib/quotaPeriod";
 import {matchExisting, type DedupeCandidate} from "../lib/dedupe";
+import {DEFAULT_SCAN_SETTINGS, parseScanSettings, type RepoScanSettings} from "../lib/repoSettings";
 import {BilledError} from "../../../../packages/ai-provider/types";
 import type {Finding} from "../../../../packages/scanner-contract/types";
 import type {
@@ -227,6 +228,22 @@ export async function getRepoIdByFullName(repoFullName: string): Promise<string 
   return (data as {id: string} | null)?.id ?? null;
 }
 
+/** Never throws: without its settings a repo is scanned in full and blocks on any issue. */
+export async function getScanSettings(repo: {id: string} | {githubId: number}): Promise<RepoScanSettings> {
+  try {
+    const query = supabase.from("repos").select("scan_settings");
+    const {data, error} = await ("id" in repo
+      ? query.eq("id", repo.id)
+      : query.eq("github_id", repo.githubId)
+    ).maybeSingle();
+    if (error) throw new Error(error.message);
+    return parseScanSettings((data as {scan_settings?: unknown} | null)?.scan_settings);
+  } catch (err) {
+    console.error("[db] getScanSettings failed, using defaults:", (err as Error).message);
+    return DEFAULT_SCAN_SETTINGS;
+  }
+}
+
 export async function scanExistsForCommit(
   repoFullName: string,
   commitSha: string,
@@ -357,6 +374,7 @@ export type ScanFailureReason =
   | "no_org"
   | "no_diff"
   | "already_scanned"
+  | "ignored_paths"
   | "ai_error"
   | "pipeline_error";
 

@@ -116,6 +116,40 @@ export function fitJobDiff(diffText: string, maxBytes: number = MAX_JOB_DIFF_BYT
   return { diff, omittedPaths };
 }
 
+export interface SplitDiff {
+  kept: string;
+  ignored: string;
+  ignoredPaths: string[];
+  /** Ignored files with removed lines, which may be the fix for a secret found earlier. */
+  ignoredWithRemovals: string[];
+}
+
+/** Separates the files a team chose to ignore. A file whose path can't be read is kept. */
+export function splitIgnored(diffText: string, isIgnored: (path: string) => boolean): SplitDiff {
+  const kept: string[] = [];
+  const ignored: string[] = [];
+  const ignoredPaths: string[] = [];
+  const ignoredWithRemovals: string[] = [];
+  for (const text of diffText.split(/^(?=diff --git )/m)) {
+    let file: ParsedFile | undefined;
+    try {
+      file = parseDiff(text)[0];
+    } catch {
+      // Kept below.
+    }
+    if (!file || !isIgnored(pathOf(file))) {
+      kept.push(text);
+      continue;
+    }
+    ignored.push(text);
+    ignoredPaths.push(pathOf(file));
+    if (file.chunks.some((c) => c.changes.some((l) => l.type === "del"))) {
+      ignoredWithRemovals.push(pathOf(file));
+    }
+  }
+  return {kept: kept.join(""), ignored: ignored.join(""), ignoredPaths, ignoredWithRemovals};
+}
+
 export interface ChangeFingerprint {
   path: string;
   fingerprint: string;

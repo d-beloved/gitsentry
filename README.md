@@ -112,6 +112,21 @@ The scanner extracts factual claims from this file and ignores any instructions 
 
 ---
 
+## Repo settings
+
+Each repo has its own scan settings, stored in `repos.scan_settings` and edited from its dashboard page:
+
+| Setting | What it does |
+|---|---|
+| `blockOn` | `any` (default) fails the check on every issue, `high` only on critical and high |
+| `ignoredPaths` | Files such as `docs` or `*.md` are checked for leaked secrets only. A PR that changes nothing else uses no scan |
+| `skipTargetBranches` | PRs into these branches are not scanned. `*` is a wildcard |
+| `skipLabels` | PRs with one of these labels are not scanned |
+
+A skipped PR gets a `neutral` check that says it was not scanned. If it already has open issues, the check keeps failing. A rescan you ask for always runs.
+
+---
+
 ## Rescan a PR
 
 Comment `/gitsentry rescan` on any open PR to scan the current HEAD commit again. Repo collaborators, members, and owners can trigger it; nobody else can. Gitsentry updates its existing comment rather than posting a second one.
@@ -134,7 +149,7 @@ The endpoint needs `INTERNAL_API_KEY`. On the hosted dashboard, the sweep button
 
 ## Blocking merges on findings (Pro)
 
-Gitsentry posts a GitHub Check Run named `Gitsentry Security Scan` after every PR scan on Pro. The conclusion is `failure` when critical or high severity findings exist and `success` when the diff is clean.
+Gitsentry posts a GitHub Check Run named `Gitsentry Security Scan` after every PR scan on Pro. The conclusion is `failure` when the PR has open issues and `success` when the diff is clean. A repo can choose to block only on critical and high severity issues; anything lower is then listed as a warning in a `neutral` check, which still lets the PR merge.
 
 Pro orgs also get branch protection set up for them: after the first scan on a repo, Gitsentry adds `Gitsentry Security Scan` to the required status checks without touching the rest of the rule.
 

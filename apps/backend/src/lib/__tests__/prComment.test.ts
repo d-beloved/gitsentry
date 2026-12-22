@@ -4,6 +4,7 @@ jest.mock("../../db/queries", () => ({
   getLatestPRCommentScan: jest.fn(),
   getUnreadPaths: jest.fn().mockResolvedValue([]),
   getOpenPRFindings: jest.fn(),
+  getScanSettings: jest.fn().mockResolvedValue({blockOn: "any", ignoredPaths: [], skipTargetBranches: [], skipLabels: []}),
 }));
 
 import {refreshPRComment, REFRESH_SUMMARY} from "../prComment";

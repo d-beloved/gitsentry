@@ -1,5 +1,6 @@
 import {App} from "@octokit/app";
 import {sortBySeverity, countBySeverity} from "./scorer";
+import {blocksMerge, type BlockLevel} from "./repoSettings";
 import {
   SEVERITY_EMOJI,
   CATEGORY_LABELS,
@@ -394,11 +395,15 @@ export async function postCheckRun(
   carried: Finding[],
   installationId: number,
   coverage?: ScanCoverage,
+  blockOn: BlockLevel = "any",
 ): Promise<void> {
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
 
-  const total = findings.length + carried.length;
+  const all = [...findings, ...carried];
+  const total = all.length;
+  const blocking = all.filter((f) => blocksMerge(blockOn, f));
+  const warnings = all.filter((f) => !blocksMerge(blockOn, f));
 
   let conclusion: string;
   let title: string;
@@ -416,11 +421,25 @@ export async function postCheckRun(
     title = "No security issues found";
     summary = "Gitsentry.dev scanned this PR and found no security issues.";
   } else {
-    conclusion = "failure";
-    const all = [...findings, ...carried];
-    title = `${total} security issue${total !== 1 ? "s" : ""} found: ${describeCounts(countBySeverity(all))}`;
+    // Warnings are neutral: the PR can merge, but the check never looks clean.
+    conclusion = blocking.length ? "failure" : "neutral";
+    title = blocking.length
+      ? `${blocking.length} security issue${blocking.length !== 1 ? "s" : ""} found: ${describeCounts(countBySeverity(blocking))}`
+      : `${warnings.length} warning${warnings.length !== 1 ? "s" : ""}: ${describeCounts(countBySeverity(warnings))}`;
+    if (blocking.length && warnings.length) {
+      title += `, plus ${warnings.length} warning${warnings.length !== 1 ? "s" : ""}`;
+    }
+    const sections: string[] = [];
+    if (blocking.length) {
+      sections.push(`Resolve ${blocking.length !== 1 ? "these" : "this"} before merging:\n\n${formatCheckIssues(blocking)}`);
+    }
+    if (warnings.length) {
+      sections.push(
+        `**Warnings.** This repo only blocks merging on critical and high severity issues:\n\n${formatCheckIssues(warnings)}`,
+      );
+    }
     summary =
-      `Resolve ${total !== 1 ? "these" : "this"} before merging:\n\n${formatCheckIssues(all)}\n\n` +
+      `${sections.join("\n\n")}\n\n` +
       "To dismiss a false positive, visit your [Gitsentry dashboard](" +
       PRODUCT_URL +
       "/dashboard).";
@@ -457,6 +476,9 @@ export type SkippedScanReason =
   | "no_scannable_changes"
   | "dependency_bot"
   | "release_automation"
+  | "skipped_branch"
+  | "skipped_label"
+  | "ignored_paths"
   | "quota_exceeded"
   | "subscription_inactive"
   | "no_org";
@@ -479,6 +501,24 @@ const SKIP_COPY: Record<SkippedScanReason, {title: string; summary: string}> = {
     summary:
       "This PR was opened by release automation and only bumps versions and " +
       "changelogs, so Gitsentry.dev did not scan it.",
+  },
+  skipped_branch: {
+    title: "Not scanned: this target branch is skipped",
+    summary:
+      "This repo's settings skip PRs into this branch, so this PR was **not scanned for " +
+      `security issues**. Change this in your [Gitsentry dashboard](${PRODUCT_URL}/dashboard).`,
+  },
+  skipped_label: {
+    title: "Not scanned: this PR has a skip label",
+    summary:
+      "This repo's settings skip PRs with one of this PR's labels, so it was **not scanned for " +
+      "security issues**. Remove the label to have it scanned.",
+  },
+  ignored_paths: {
+    title: "Only ignored files changed",
+    summary:
+      "Every changed file is in a path this repo ignores, so they were checked for leaked " +
+      "secrets only. None were found, and no scan was used.",
   },
   quota_exceeded: {
     title: "Monthly scan limit reached",
