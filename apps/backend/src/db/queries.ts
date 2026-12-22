@@ -69,7 +69,7 @@ export async function getOrgByInstallationId(
 ): Promise<OrgWithUsage | null> {
   const {data} = await supabase
     .from("installations")
-    .select("org_id, orgs(id, plan, subscription_status, scan_count_month, scan_month, sweep_trials_used, sweep_count_month, sweep_month, paddle_subscription_id)")
+    .select("org_id, orgs(id, plan, subscription_status, scan_count_month, scan_month, bonus_scans, bonus_scans_month, sweep_trials_used, sweep_count_month, sweep_month, paddle_subscription_id)")
     .eq("github_install_id", installationId)
     .single();
   return (data?.orgs as unknown as OrgWithUsage) ?? null;
@@ -1205,7 +1205,7 @@ export async function getOrgByRepoId(
   const {data, error} = await supabase
     .from("repos")
     .select(
-      "org_id, orgs(id, plan, scan_count_month, scan_month, sweep_trials_used, sweep_count_month, sweep_month, subscription_status, paddle_subscription_id)",
+      "org_id, orgs(id, plan, scan_count_month, scan_month, bonus_scans, bonus_scans_month, sweep_trials_used, sweep_count_month, sweep_month, subscription_status, paddle_subscription_id)",
     )
     .eq("id", repoId)
     .single();

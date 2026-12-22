@@ -14,10 +14,9 @@ import {parseDiffStats, fitJobDiff} from "../lib/differ";
 import {dispatchScan} from "../lib/queue";
 import {manualScanBlockReason, releaseClaimedScanSlot} from "../lib/entitlement";
 import {asyncRoute} from "./asyncRoute";
+import {scanLimitFor} from "../lib/scanLimit";
 
 const router = express.Router();
-
-const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
 
 const verifyInternalKey = requireInternalKey("rescan");
 
@@ -53,7 +52,7 @@ router.post(
     }
 
     const plan = org?.plan ?? "free";
-    const scanLimit = SCAN_LIMITS[plan] ?? SCAN_LIMITS.free;
+    const scanLimit = scanLimitFor(org);
 
     const blocked = manualScanBlockReason(org, repoRow.is_private);
     if (blocked) {

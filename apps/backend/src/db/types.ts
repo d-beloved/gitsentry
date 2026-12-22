@@ -73,6 +73,9 @@ export interface OrgSummary {
 export interface OrgWithUsage extends OrgSummary {
   scan_count_month: number | null;
   scan_month: string | null;
+  // Scans given by an admin; they count only while bonus_scans_month is the current period.
+  bonus_scans: number | null;
+  bonus_scans_month: string | null;
   sweep_trials_used: number;
   sweep_count_month: number | null;
   sweep_month: string | null;
