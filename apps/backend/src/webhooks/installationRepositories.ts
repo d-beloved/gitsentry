@@ -3,10 +3,11 @@ import {
   attachRepos,
   getOrgByInstallationId,
   removedRepoFields,
-  saveDefaultBranch,
   type InstalledRepo,
+  type ProtectedBranches,
 } from "../db/queries";
-import { setupBranchProtection, removeBranchProtection } from "../lib/github";
+import { protectRepo } from "../lib/branchProtection";
+import { removeBranchProtection } from "../lib/github";
 
 export async function handleInstallationRepositories(
   payload: Record<string, unknown>,
@@ -42,9 +43,7 @@ export async function handleInstallationRepositories(
     if (org.plan === "pro") {
       await Promise.allSettled(
         repositoriesAdded.map((r) =>
-          setupBranchProtection(r.full_name as string, installationId)
-            .then((branch) => saveDefaultBranch(r.full_name as string, branch))
-            .catch((err: Error) =>
+          protectRepo(r.full_name as string, installationId).catch((err: Error) =>
               console.error(
                 `[installation_repositories] branch protection setup failed for ${r.full_name}:`,
                 err.message,
@@ -61,25 +60,27 @@ export async function handleInstallationRepositories(
     if (org.plan === "pro") {
       const { data: repoDetails } = await supabase
         .from("repos")
-        .select("full_name, default_branch")
+        .select("full_name, default_branch, protected_branches")
         .in("github_id", githubIds)
         .eq("installation_id", installationId);
 
       if (repoDetails?.length) {
         await Promise.allSettled(
-          (repoDetails as Array<{ full_name: string; default_branch: string | null }>).map(
-            (r) =>
-              removeBranchProtection(
-                r.full_name,
-                r.default_branch ?? "main",
-                installationId,
-              ).catch((err: Error) =>
+          (repoDetails as Array<{
+            full_name: string;
+            default_branch: string | null;
+            protected_branches: ProtectedBranches | null;
+          }>).flatMap((r) => {
+            const extras = Object.entries(r.protected_branches ?? {}).filter(([, v]) => v !== "off").map(([b]) => b);
+            return [...new Set([r.default_branch ?? "main", ...extras])].map((branch) =>
+              removeBranchProtection(r.full_name, branch, installationId).catch((err: Error) =>
                 console.error(
-                  `[installation_repositories] branch protection removal failed for ${r.full_name}:`,
+                  `[installation_repositories] branch protection removal failed for ${r.full_name}@${branch}:`,
                   err.message,
                 ),
               ),
-          ),
+            );
+          }),
         );
       }
     }

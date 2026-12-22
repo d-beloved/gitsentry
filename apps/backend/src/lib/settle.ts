@@ -1,7 +1,7 @@
 import type Bull from "bull";
 import type {PRScanInput} from "../webhooks/pullRequest";
 import {releaseWebhookKey, scanExistsForCommit} from "../db/queries";
-import {getPullRequest} from "./github";
+import {cancelWaitingCheck, getPullRequest} from "./github";
 import {createQueue} from "./queue";
 
 const DEFAULT_SETTLE_SECONDS = 120;
@@ -15,6 +15,12 @@ export function settleSeconds(raw = process.env.PR_SETTLE_SECONDS): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SETTLE_SECONDS;
 }
 
+function closeWaiting(input: PRScanInput, reason: "superseded" | "draft"): Promise<void> {
+  return cancelWaitingCheck(input.repo.fullName, input.headSha, input.installationId, reason).catch((err: Error) =>
+    console.error("[settle] cancelWaitingCheck failed:", err.message),
+  );
+}
+
 /** Scans the commit if it is still the PR's latest; a newer push has its own job waiting. */
 export async function settlePush(input: PRScanInput): Promise<void> {
   const {repo, prNumber, headSha, installationId} = input;
@@ -23,11 +29,13 @@ export async function settlePush(input: PRScanInput): Promise<void> {
   if (latest !== headSha) {
     console.log(`[settle] ${repo.fullName}#${prNumber} ${headSha} superseded by ${latest}`);
     // Never scanned, so a force-push back to this commit must not look like a duplicate.
+    await closeWaiting(input, "superseded");
     await releaseWebhookKey(commitKeyFor(repo.githubId, headSha));
     return;
   }
   if (draft) {
     console.log(`[settle] ${repo.fullName}#${prNumber} went back to draft`);
+    await closeWaiting(input, "draft");
     await releaseWebhookKey(commitKeyFor(repo.githubId, headSha));
     return;
   }

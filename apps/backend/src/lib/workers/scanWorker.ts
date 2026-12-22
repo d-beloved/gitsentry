@@ -8,9 +8,9 @@ import {
   postUpgradeComment,
   postSkippedCheckRun,
   postIncompleteCheckRun,
+  postCheckProgress,
   postSubscriptionPausedComment,
   hasRequiredCheck,
-  setupBranchProtection,
   type SkippedScanReason,
 } from "../github";
 import { resolveSecurityContext } from "../securityContext";
@@ -36,7 +36,6 @@ import {
   getScanRefundState,
   getScanSettings,
   markScanCreditRefunded,
-  saveDefaultBranch,
   saveInheritedFindings,
   recordScannedChanges,
   getUnreadPaths,
@@ -45,6 +44,7 @@ import {
 import { notifyIfNeeded, notifyScanFailure } from "../notifier";
 import { prCoverage, trackedElsewhere } from "../prComment";
 import { isLapsedSubscription, releaseClaimedScanSlot } from "../entitlement";
+import {protectRepo} from "../branchProtection";
 import type { AIAnalysisResult, ScanJobData, Finding } from "../../../../../packages/scanner-contract/types";
 
 const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
@@ -353,6 +353,12 @@ export async function processScanJob(
       }
     }
 
+    if (prNumber != null && commitSha && isPro) {
+      await withTimeout(
+        postCheckProgress(repoFullName, commitSha, installationId, "scanning"), 10_000, "postCheckProgress",
+      ).catch((err: Error) => console.error("[worker] postCheckProgress failed:", err.message));
+    }
+
     const result: AIAnalysisResult = secretsOnly
       ? { summary: SECRETS_ONLY_SUMMARY, issues: [], paths_read: [], paths_unread: data.omittedPaths ?? [] }
       : await readWithAI(data, diff);
@@ -459,11 +465,9 @@ export async function processScanJob(
 
     if (prNumber != null && commitSha && isPro) {
       // Lazy setup for repos installationRepositories never saw.
-      setupBranchProtection(repoFullName, installationId)
-        .then((protectedBranch) => saveDefaultBranch(repoFullName, protectedBranch))
-        .catch((err: Error) =>
-          console.error("[worker] lazy branch protection setup failed:", err.message),
-        );
+      protectRepo(repoFullName, installationId).catch((err: Error) =>
+        console.error("[worker] lazy branch protection setup failed:", err.message),
+      );
       postCheckRun(
         repoFullName, commitSha, findings, carried, installationId, coverage, settings.blockOn,
       ).catch((err: Error) =>

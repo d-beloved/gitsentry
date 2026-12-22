@@ -151,9 +151,9 @@ The endpoint needs `INTERNAL_API_KEY`. On the hosted dashboard, the sweep button
 
 ## Blocking merges on findings (Pro)
 
-Gitsentry posts a GitHub Check Run named `Gitsentry Security Scan` after every PR scan on Pro. The conclusion is `failure` when the PR has open issues and `success` when the diff is clean. A repo can choose to block only on critical and high severity issues; anything lower is then listed as a warning in a `neutral` check, which still lets the PR merge.
+Gitsentry posts a GitHub Check Run named `Gitsentry Security Scan` on every PR on Pro. It shows as waiting from the moment you push, as running once the scan starts, and then gives the result: `failure` when the PR has open issues, `success` when the diff is clean. A repo can choose to block only on critical and high severity issues; anything lower is then listed as a warning in a `neutral` check, which still lets the PR merge.
 
-Pro orgs also get branch protection set up for them: after the first scan on a repo, Gitsentry adds `Gitsentry Security Scan` to the required status checks without touching the rest of the rule.
+Pro orgs also get branch protection set up for them. When a repo is added, or at its next scan, Gitsentry adds `Gitsentry Security Scan` to the required status checks of the default branch and of any `main`, `master`, `dev`, `develop`, `staging`, `production` or `prod` branch, without touching the rest of the rule. You can add other branches, or turn any of the extra ones off, from the repo's page in the dashboard.
 
 To wire it up by hand:
 

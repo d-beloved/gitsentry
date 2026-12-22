@@ -8,6 +8,7 @@ jest.mock("../../lib/github", () => ({
   postCheckRun: jest.fn().mockResolvedValue(undefined),
   postSkippedCheckRun: jest.fn().mockResolvedValue(undefined),
   postIncompleteCheckRun: jest.fn().mockResolvedValue(undefined),
+  postCheckProgress: jest.fn().mockResolvedValue(undefined),
   hasRequiredCheck: jest.requireActual("../../lib/github").hasRequiredCheck,
 }));
 jest.mock("../../db/queries", () => ({
@@ -28,10 +29,13 @@ jest.mock("../../db/queries", () => ({
 jest.mock("../../lib/queue", () => ({
   dispatchScan: jest.fn(),
 }));
-jest.mock("../../lib/settle", () => ({deferScan: jest.fn().mockResolvedValue(false)}));
+jest.mock("../../lib/settle", () => ({
+  deferScan: jest.fn().mockResolvedValue(false),
+  settleSeconds: jest.fn(() => 120),
+}));
 
 import { handlePR } from "../pullRequest";
-import { getDiff, getIncrementalDiff, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
+import { getDiff, getIncrementalDiff, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, postCheckProgress } from "../../lib/github";
 import { getOrgByInstallationId, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getScanSettings, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
 import { dispatchScan } from "../../lib/queue";
 import { deferScan } from "../../lib/settle";
@@ -98,6 +102,32 @@ afterEach(() => {
 
 // The check run is posted from a floating async IIFE; let it drain.
 const flush = (): Promise<void> => new Promise((r) => setImmediate(r));
+
+describe("handlePR — showing the check before the result", () => {
+  it("shows a held push as waiting, before anything is held or scanned", async () => {
+    (deferScan as jest.Mock).mockImplementationOnce(async () => {
+      expect(postCheckProgress).toHaveBeenCalledWith("acme/app", "abc1234", 42, "settling");
+      return true;
+    });
+    await handlePR(payload({action: "synchronize"}));
+    expect(deferScan).toHaveBeenCalled();
+    expect(dispatchScan).not.toHaveBeenCalled();
+  });
+
+  it("shows a new PR as starting, and still scans it when GitHub refuses the check", async () => {
+    (postCheckProgress as jest.Mock).mockRejectedValueOnce(new Error("down"));
+    await handlePR(payload());
+    expect(postCheckProgress).toHaveBeenCalledWith("acme/app", "abc1234", 42, "starting");
+    expect(dispatchScan).toHaveBeenCalled();
+  });
+
+  it("shows nothing on plans without the check, or on drafts", async () => {
+    await handlePR(payload({draft: true}));
+    (getOrgByInstallationId as jest.Mock).mockResolvedValue(FREE);
+    await handlePR(payload());
+    expect(postCheckProgress).not.toHaveBeenCalled();
+  });
+});
 
 describe("handlePR — releasing a required check on skips", () => {
   it("releases the check for a dependency-bot PR on a Pro repo", async () => {

@@ -459,7 +459,7 @@ export async function postCheckRun(
   const blocking = all.filter((f) => blocksMerge(blockOn, f));
   const warnings = all.filter((f) => !blocksMerge(blockOn, f));
 
-  let conclusion: string;
+  let conclusion: "success" | "failure" | "neutral";
   let title: string;
   let summary: string;
 
@@ -500,15 +500,122 @@ export async function postCheckRun(
     if (partial) summary += `\n\n**Partial scan:** ${partial}`;
   }
 
-  await octokit.request("POST /repos/{owner}/{repo}/check-runs", {
+  await finishCheckRun({octokit, owner, repo}, headSha, conclusion, {title, summary});
+}
+
+type Octokit = Awaited<ReturnType<typeof getOctokit>>;
+type RepoRef = {octokit: Octokit; owner: string; repo: string};
+type CheckOutput = {title: string; summary: string};
+
+async function listCheckRuns({octokit, owner, repo}: RepoRef, headSha: string) {
+  const {data} = await octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", {
     owner,
     repo,
-    name: "Gitsentry Security Scan",
-    head_sha: headSha,
-    status: "completed",
-    conclusion,
-    output: {title, summary},
+    ref: headSha,
+    check_name: CHECK_NAME,
+    app_id: Number(process.env.GITHUB_APP_ID),
+    filter: "all",
+    per_page: 100,
   });
+  return data.check_runs;
+}
+
+/** Turns the waiting check into the result. One left waiting would block the PR for good. */
+async function finishCheckRun(
+  ref: RepoRef,
+  headSha: string,
+  conclusion: "success" | "failure" | "neutral" | "timed_out",
+  output: CheckOutput,
+): Promise<void> {
+  const {octokit, owner, repo} = ref;
+  const result = {status: "completed" as const, conclusion, output};
+  try {
+    const waiting = (await listCheckRuns(ref, headSha)).filter((run) => run.status !== "completed");
+    for (const run of waiting) {
+      await octokit.request("PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}", {
+        owner, repo, check_run_id: run.id, ...result,
+      });
+    }
+    if (waiting.length) return;
+  } catch (err) {
+    // A new run replaces the waiting one, so the result still counts.
+    console.warn(`[github] waiting check not updated for ${owner}/${repo}:`, (err as Error).message);
+  }
+  await octokit.request("POST /repos/{owner}/{repo}/check-runs", {
+    owner, repo, name: CHECK_NAME, head_sha: headSha, ...result,
+  });
+}
+
+const PROGRESS_COPY = {
+  settling: {
+    status: "queued",
+    title: "Waiting for more pushes",
+    summary:
+      "Gitsentry.dev waits a couple of minutes after a push, so several quick pushes count as " +
+      "one scan. The scan then starts by itself, and the result appears here.",
+  },
+  starting: {
+    status: "queued",
+    title: "Scan starting",
+    summary: "Gitsentry.dev is about to scan this PR. The result appears here.",
+  },
+  scanning: {
+    status: "in_progress",
+    title: "Scanning this PR",
+    summary: "Gitsentry.dev is reading the changes. The result appears here.",
+  },
+} as const;
+
+/** Shows the check before there is a result. Await it, or it could land after the result and block the PR. */
+export async function postCheckProgress(
+  repoFullName: string,
+  headSha: string,
+  installationId: number,
+  stage: keyof typeof PROGRESS_COPY,
+): Promise<void> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const {status, title, summary} = PROGRESS_COPY[stage];
+  const progress = {status, output: {title, summary}};
+
+  const waiting = (await listCheckRuns({octokit, owner, repo}, headSha)).find((run) => run.status !== "completed");
+  if (waiting) {
+    await octokit.request("PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}", {
+      owner, repo, check_run_id: waiting.id, ...progress,
+    });
+    return;
+  }
+  await octokit.request("POST /repos/{owner}/{repo}/check-runs", {
+    owner, repo, name: CHECK_NAME, head_sha: headSha, ...progress,
+  });
+}
+
+const CANCEL_COPY = {
+  superseded: {
+    title: "Replaced by a newer push",
+    summary: "A newer push arrived before this commit was scanned. See the check on the latest commit.",
+  },
+  draft: {
+    title: "Waiting until this PR is ready for review",
+    summary: "This PR went back to draft, so it was not scanned. The scan starts when it is marked ready.",
+  },
+};
+
+/** Closes a waiting check for a commit that won't be scanned. "cancelled" keeps merging blocked. */
+export async function cancelWaitingCheck(
+  repoFullName: string,
+  headSha: string,
+  installationId: number,
+  reason: keyof typeof CANCEL_COPY,
+): Promise<void> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  for (const run of await listCheckRuns({octokit, owner, repo}, headSha)) {
+    if (run.status === "completed") continue;
+    await octokit.request("PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}", {
+      owner, repo, check_run_id: run.id, status: "completed", conclusion: "cancelled", output: CANCEL_COPY[reason],
+    });
+  }
 }
 
 // Paddle sets plan:"free" on lapse, so status is the only sign the org's repos
@@ -608,13 +715,8 @@ export async function postSkippedCheckRun(
   // Some callers write no scan row, so redeliveries are deduped here. On lookup
   // failure post anyway: a duplicate is cosmetic, a missing check blocks merge.
   try {
-    const {data} = await octokit.request(
-      "GET /repos/{owner}/{repo}/commits/{ref}/check-runs",
-      {owner, repo, ref: headSha, check_name: CHECK_NAME},
-    );
-    if (data.check_runs.some((run) => run.status === "completed")) {
-      return;
-    }
+    const runs = await listCheckRuns({octokit, owner, repo}, headSha);
+    if (runs.length && runs.every((run) => run.status === "completed" && run.conclusion !== "cancelled")) return;
   } catch (err) {
     console.warn(
       `[github] check-run lookup failed for ${repoFullName}@${headSha.slice(0, 7)} — posting anyway:`,
@@ -632,15 +734,7 @@ export async function postSkippedCheckRun(
         `[Gitsentry dashboard](${PRODUCT_URL}/dashboard).`
       : copy.summary;
 
-  await octokit.request("POST /repos/{owner}/{repo}/check-runs", {
-    owner,
-    repo,
-    name: CHECK_NAME,
-    head_sha: headSha,
-    status: "completed",
-    conclusion: "neutral",
-    output: {title: copy.title, summary},
-  });
+  await finishCheckRun({octokit, owner, repo}, headSha, "neutral", {title: copy.title, summary});
 }
 
 /** "timed_out", not "neutral": a security gate must not open because our pipeline failed; Re-run rescans. */
@@ -653,28 +747,63 @@ export async function postIncompleteCheckRun(
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
 
-  await octokit.request("POST /repos/{owner}/{repo}/check-runs", {
-    owner,
-    repo,
-    name: CHECK_NAME,
-    head_sha: headSha,
-    status: "completed",
-    conclusion: "timed_out",
-    output: {
-      title: "Scan did not complete",
-      summary:
-        "Gitsentry.dev started scanning this commit but the scan never finished, " +
-        "so this PR has not been checked for security issues.\n\n" +
-        (creditRefunded ? "The scan credit has been refunded to your account.\n\n" : "") +
-        "Click **Re-run** on this check to scan the PR again, or start a rescan from your " +
-        `[Gitsentry dashboard](${PRODUCT_URL}/dashboard).`,
-    },
+  await finishCheckRun({octokit, owner, repo}, headSha, "timed_out", {
+    title: "Scan did not complete",
+    summary:
+      "Gitsentry.dev started scanning this commit but the scan never finished, " +
+      "so this PR has not been checked for security issues.\n\n" +
+      (creditRefunded ? "The scan credit has been refunded to your account.\n\n" : "") +
+      "Click **Re-run** on this check to scan the PR again, or start a rescan from your " +
+      `[Gitsentry dashboard](${PRODUCT_URL}/dashboard).`,
   });
 }
 
 // --- Branch protection ---
 
 const CHECK_NAME = "Gitsentry Security Scan";
+
+/** Requires our check, keeping existing rules. Returns whether we created the rule; null if it was already there. */
+async function requireCheck({octokit, owner, repo}: RepoRef, branch: string): Promise<boolean | null> {
+  let existing: {required_status_checks?: {contexts?: string[]}} | null = null;
+  try {
+    const {data} = await octokit.request(
+      "GET /repos/{owner}/{repo}/branches/{branch}/protection",
+      {owner, repo, branch},
+    );
+    existing = data;
+  } catch (err) {
+    // Only a 404 means unprotected; on any other error the PUT below could replace the repo's own rules.
+    if ((err as {status?: number}).status !== 404) throw err;
+  }
+
+  if (!existing) {
+    await octokit.request("PUT /repos/{owner}/{repo}/branches/{branch}/protection", {
+      owner,
+      repo,
+      branch,
+      required_status_checks: {strict: false, contexts: [CHECK_NAME]},
+      enforce_admins: false,
+      required_pull_request_reviews: null,
+      restrictions: null,
+    });
+    return true;
+  }
+  if (existing.required_status_checks?.contexts?.includes(CHECK_NAME)) return null;
+
+  if (existing.required_status_checks) {
+    await octokit.request(
+      "POST /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks/contexts",
+      {owner, repo, branch, contexts: [CHECK_NAME]},
+    );
+  } else {
+    // The contexts endpoint 404s until required checks are switched on.
+    await octokit.request(
+      "PATCH /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks",
+      {owner, repo, branch, strict: false, contexts: [CHECK_NAME]},
+    );
+  }
+  return false;
+}
 
 /**
  * Requires our check on the default branch, keeping any existing protection. Returns that branch.
@@ -687,44 +816,42 @@ export async function setupBranchProtection(
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
   const {data: details} = await octokit.request("GET /repos/{owner}/{repo}", {owner, repo});
-  const branch = details.default_branch;
+  await requireCheck({octokit, owner, repo}, details.default_branch);
+  return details.default_branch;
+}
 
-  let hasExistingProtection = false;
-  let existingContexts: string[] = [];
+/** Requires our check on one named branch. */
+export async function protectBranch(
+  repoFullName: string,
+  branch: string,
+  installationId: number,
+): Promise<boolean | null> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  return requireCheck({octokit, owner, repo}, branch);
+}
 
-  try {
-    const {data} = await octokit.request(
-      "GET /repos/{owner}/{repo}/branches/{branch}/protection",
-      {owner, repo, branch},
-    );
-    hasExistingProtection = true;
-    existingContexts = data.required_status_checks?.contexts ?? [];
-  } catch (err) {
-    // Only a 404 means unprotected; on any other error the PUT below could replace the repo's own rules.
-    if ((err as {status?: number}).status !== 404) throw err;
-  }
-
-  if (hasExistingProtection) {
-    if (existingContexts.includes(CHECK_NAME)) return branch;
-    await octokit.request(
-      "POST /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks/contexts",
-      {owner, repo, branch, contexts: [CHECK_NAME]},
-    );
-  } else {
-    await octokit.request(
-      "PUT /repos/{owner}/{repo}/branches/{branch}/protection",
-      {
-        owner,
-        repo,
-        branch,
-        required_status_checks: {strict: false, contexts: [CHECK_NAME]},
-        enforce_admins: false,
-        required_pull_request_reviews: null,
-        restrictions: null,
-      },
-    );
-  }
-  return branch;
+/** Which of these branches exist in the repo. */
+export async function existingBranches(
+  repoFullName: string,
+  names: string[],
+  installationId: number,
+): Promise<string[]> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const found = await Promise.all(
+    names.map(async (branch) => {
+      try {
+        const {data} = await octokit.request("GET /repos/{owner}/{repo}/branches/{branch}", {owner, repo, branch});
+        // GitHub redirects a renamed branch's old name to the new one.
+        return data.name === branch;
+      } catch (err) {
+        if ((err as {status?: number}).status === 404) return false;
+        throw err;
+      }
+    }),
+  );
+  return names.filter((_, i) => found[i]);
 }
 
 export async function postSyncSkipComment(

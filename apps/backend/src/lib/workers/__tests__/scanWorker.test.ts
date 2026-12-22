@@ -11,10 +11,11 @@ jest.mock("../../github", () => ({
   postSkippedCheckRun: jest.fn().mockResolvedValue(undefined),
   postIncompleteCheckRun: jest.fn().mockResolvedValue(undefined),
   postSubscriptionPausedComment: jest.fn().mockResolvedValue(456),
-  setupBranchProtection: jest.fn().mockResolvedValue("main"),
+  postCheckProgress: jest.fn().mockResolvedValue(undefined),
   // Real implementation: the check-run tests assert which orgs it admits.
   hasRequiredCheck: jest.requireActual("../../github").hasRequiredCheck,
 }));
+jest.mock("../../branchProtection", () => ({protectRepo: jest.fn().mockResolvedValue(undefined)}));
 jest.mock("../../securityContext", () => ({
   resolveSecurityContext: jest.fn().mockResolvedValue({ repoSecurityContext: "", classification: undefined }),
 }));
@@ -51,7 +52,6 @@ jest.mock("../../../db/queries", () => ({
   refundScanSlot: jest.fn().mockResolvedValue(undefined),
   markScanStarted: jest.fn().mockResolvedValue(true),
   getScanRefundState: jest.fn().mockResolvedValue({quotaClaimed: false, creditRefunded: false}),
-  saveDefaultBranch: jest.fn().mockResolvedValue(undefined),
   getScanSettings: jest.fn(),
   markScanCreditRefunded: jest.fn().mockResolvedValue(undefined),
 }));
@@ -71,7 +71,6 @@ import {
   getOpenPRFindings,
   saveFindings,
   getFindingRefs,
-  saveDefaultBranch,
   getUnreadPaths,
   saveUnreadPaths,
   recordScannedChanges,
@@ -81,13 +80,14 @@ import {
   getScanSettings,
   markScanCreditRefunded,
 } from "../../../db/queries";
+import {protectRepo} from "../../branchProtection";
 import {
   postPRReview,
   postCheckRun,
   postSkippedCheckRun,
   postIncompleteCheckRun,
   postSubscriptionPausedComment,
-  setupBranchProtection,
+  postCheckProgress,
 } from "../../github";
 import { notifyScanFailure, notifyIfNeeded } from "../../notifier";
 import { DEFAULT_SCAN_SETTINGS } from "../../repoSettings";
@@ -550,7 +550,7 @@ describe("processScanJob — issues already on record", () => {
 });
 
 describe("processScanJob — merge block", () => {
-  it("never puts it on the PR's own branch", async () => {
+  it("goes on the shared branches, never the PR's own, and shows the scan running before its result", async () => {
     (getOrgByRepoId as jest.Mock).mockResolvedValue({
       id: "org-1", plan: "pro", subscription_status: "active", scan_month: "2026-07",
     });
@@ -558,13 +558,14 @@ describe("processScanJob — merge block", () => {
     (analyzeCode as jest.Mock).mockResolvedValue({
       issues: [], tokensIn: 1, tokensOut: 1, modelName: "test-model",
     });
-    (setupBranchProtection as jest.Mock).mockResolvedValue("trunk");
 
     await processScanJob(baseJob);
     await new Promise(setImmediate);
 
-    expect(setupBranchProtection).toHaveBeenCalledWith("acme/app", 42);
-    expect(saveDefaultBranch).toHaveBeenCalledWith("acme/app", "trunk");
+    expect(protectRepo).toHaveBeenCalledWith("acme/app", 42);
+    expect((postCheckProgress as jest.Mock).mock.calls[0].slice(2)).toEqual([42, "scanning"]);
+    expect((postCheckProgress as jest.Mock).mock.invocationCallOrder[0])
+      .toBeLessThan((postCheckRun as jest.Mock).mock.invocationCallOrder[0]);
   });
 });
 

@@ -264,6 +264,9 @@ ALTER TABLE repos ADD COLUMN IF NOT EXISTS default_branch   TEXT DEFAULT 'main';
 -- What blocks a merge, ignored paths and PR skip rules. NULL = defaults.
 ALTER TABLE repos ADD COLUMN IF NOT EXISTS scan_settings JSONB;
 
+-- Extra branches our check is required on: true/false = we created the rule or joined one, 'off' = turned off by the team.
+ALTER TABLE repos ADD COLUMN IF NOT EXISTS protected_branches JSONB NOT NULL DEFAULT '{}';
+
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS paddle_customer_id       TEXT;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS paddle_subscription_id   TEXT;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS subscription_status      TEXT DEFAULT 'inactive';
