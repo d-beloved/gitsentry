@@ -1587,3 +1587,39 @@ export async function evalRunInFlight(): Promise<boolean> {
   }
   return (data ?? []).length > 0;
 }
+
+export interface QuotaAlertTarget {
+  slackWebhook: string | null;
+  email: string | null;
+}
+
+/** The warning level newly reached, or null. Marks it as sent, so each level goes out once per period. */
+export async function claimQuotaAlert(
+  orgId: string,
+  scanLimit: number,
+): Promise<{level: number; used: number} | null> {
+  const {data, error} = await supabase.rpc("claim_quota_alert", {p_org_id: orgId, p_limit: scanLimit});
+  if (error) throw new Error(`claim_quota_alert: ${error.message}`);
+  return (data as {level: number; used: number}[] | null)?.[0] ?? null;
+}
+
+/** The org's alert settings, or the owner's email when none are set. */
+export async function getQuotaAlertTarget(orgId: string): Promise<QuotaAlertTarget> {
+  const {data: org} = await supabase
+    .from("orgs")
+    .select("alert_slack_webhook, alert_email")
+    .eq("id", orgId)
+    .single();
+  const slackWebhook = (org?.alert_slack_webhook as string | null) || null;
+  const email = (org?.alert_email as string | null) || null;
+  if (slackWebhook || email) return {slackWebhook, email};
+
+  const {data: owners} = await supabase
+    .from("users")
+    .select("email")
+    .eq("org_id", orgId)
+    .eq("role", "owner")
+    .not("email", "is", null)
+    .limit(1);
+  return {slackWebhook: null, email: (owners?.[0]?.email as string | undefined) ?? null};
+}

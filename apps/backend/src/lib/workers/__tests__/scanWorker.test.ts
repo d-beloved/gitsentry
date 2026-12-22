@@ -22,6 +22,9 @@ jest.mock("../../notifier", () => ({
   notifyIfNeeded: jest.fn().mockResolvedValue(undefined),
   notifyScanFailure: jest.fn().mockResolvedValue(undefined),
 }));
+jest.mock("../../quotaAlert", () => ({
+  warnIfQuotaLow: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../../db/queries", () => ({
   saveFindings: jest.fn().mockResolvedValue([]),
   // false = reaped row, which stops a second refund/notify.
@@ -55,6 +58,7 @@ jest.mock("../../../db/queries", () => ({
 
 import { processScanJob } from "../scanWorker";
 import { analyzeCode } from "../../ai";
+import { warnIfQuotaLow } from "../../quotaAlert";
 import {
   updateScanStatus,
   getOrgByRepoId,
@@ -139,6 +143,19 @@ describe("processScanJob — scan outcomes", () => {
     expect(updateScanStatus).toHaveBeenCalledWith(
       "scan-1", [], 0, "skipped", { failureReason: "quota_exceeded" },
     );
+    expect(warnIfQuotaLow).not.toHaveBeenCalled();
+  });
+
+  it("checks for a quota warning once a scan is counted", async () => {
+    (getOrgByRepoId as jest.Mock).mockResolvedValue({
+      id: "org-1", plan: "starter", subscription_status: "active", scan_month: "2026-07",
+    });
+    (tryClaimScan as jest.Mock).mockResolvedValue(true);
+
+    await processScanJob(baseJob).catch(() => undefined);
+
+    expect(warnIfQuotaLow).toHaveBeenCalledTimes(1);
+    expect(warnIfQuotaLow).toHaveBeenCalledWith("org-1", 50, "starter");
   });
 
   it("refunds the credit and notifies when the pipeline errors after claiming a slot", async () => {

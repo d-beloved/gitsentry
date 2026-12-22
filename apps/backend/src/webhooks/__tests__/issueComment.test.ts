@@ -3,6 +3,9 @@ jest.mock("../../lib/github", () => ({
   getDiff: jest.fn(),
   getInstallationOctokit: jest.fn(async () => ({request})),
 }));
+jest.mock("../../lib/quotaAlert", () => ({
+  warnIfQuotaLow: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../db/queries", () => ({
   saveScan: jest.fn(),
   getOrgByInstallationId: jest.fn(),
@@ -15,6 +18,7 @@ jest.mock("../../lib/queue", () => ({
 }));
 
 import { handleIssueComment } from "../issueComment";
+import { warnIfQuotaLow } from "../../lib/quotaAlert";
 import { getDiff } from "../../lib/github";
 import {
   saveScan,
@@ -89,6 +93,7 @@ describe("handleIssueComment — eligibility", () => {
     await handleIssueComment(payload({private: true}));
 
     expect(tryClaimScan).toHaveBeenCalled();
+    expect(warnIfQuotaLow).toHaveBeenCalledTimes(1);
     expect(markScanQuotaClaimed).toHaveBeenCalledWith("scan-1");
     expect(dispatchScan).toHaveBeenCalledWith(
       expect.objectContaining({scanId: "scan-1", quotaAlreadyClaimed: true}),

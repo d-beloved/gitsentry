@@ -1,3 +1,4 @@
+import {warnIfQuotaLow} from "../lib/quotaAlert";
 import express, {Request, Response} from "express";
 import {requireInternalKey} from "./internalAuth";
 import {getDiff, getInstallationOctokit} from "../lib/github";
@@ -82,6 +83,8 @@ router.post(
       });
       return;
     }
+
+    void warnIfQuotaLow(org.id, scanLimit, plan);
 
     // Advisory only. On free, a stale scan_month means the RPC just reset the
     // month, so treat it as 0 used; paid scan_month is Paddle-controlled.

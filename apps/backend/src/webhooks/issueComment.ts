@@ -1,3 +1,4 @@
+import {warnIfQuotaLow} from "../lib/quotaAlert";
 import {getDiff, getInstallationOctokit} from "../lib/github";
 import {
   saveScan,
@@ -106,6 +107,8 @@ export async function handleIssueComment(
     );
     return;
   }
+
+  void warnIfQuotaLow(org.id, scanLimit, plan);
 
   const currentCalMonth = new Date().toISOString().slice(0, 7);
   const scansUsed =
