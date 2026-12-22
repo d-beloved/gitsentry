@@ -32,6 +32,28 @@ export async function getInstallationOctokit(installationId: number) {
 
 const getOctokit = getInstallationOctokit;
 
+export interface HookDelivery {
+  id: number;
+  guid: string;
+  delivered_at: string;
+  status_code: number;
+  event: string;
+  action: string | null;
+}
+
+/** One page of GitHub's log of webhooks sent to this app, newest first. */
+export async function listHookDeliveries(cursor?: string): Promise<{deliveries: HookDelivery[]; next?: string}> {
+  const {data, headers} = await getApp().octokit.request("GET /app/hook/deliveries", {per_page: 100, cursor});
+  const link = headers.link?.split(",").find((l: string) => l.includes('rel="next"'));
+  const next = link?.match(/[?&]cursor=([^&>]+)/)?.[1];
+  return {deliveries: data as HookDelivery[], next: next && decodeURIComponent(next)};
+}
+
+export async function getHookPayload(deliveryId: number): Promise<Record<string, unknown>> {
+  const {data} = await getApp().octokit.request("GET /app/hook/deliveries/{delivery_id}", {delivery_id: deliveryId});
+  return (data.request.payload ?? {}) as Record<string, unknown>;
+}
+
 // --- GitHub API calls ---
 
 export async function getDiff(
@@ -80,6 +102,20 @@ export async function getPullRequest(
     pull_number: prNumber,
   });
   return {headSha: data.head.sha, baseSha: data.base.sha, draft: !!data.draft};
+}
+
+/** The PR as a webhook would send it now. */
+export async function getPullRequestPayload(
+  repoFullName: string,
+  prNumber: number,
+  installationId: number,
+): Promise<Record<string, unknown>> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const {data} = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+    owner, repo, pull_number: prNumber,
+  });
+  return data as unknown as Record<string, unknown>;
 }
 
 export async function getIncrementalDiff(
