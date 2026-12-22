@@ -61,6 +61,9 @@ const MAIN_BRANCHES = ["main", "master"];
 
 const MAX_DIFF_BYTES = 200_000;
 
+// What a queued scan carries. Above the scanner's budget, so that budget decides what is dropped.
+const MAX_JOB_DIFF_BYTES = 1_000_000;
+
 export {
   SEVERITY_ORDER,
   SEVERITY_EMOJI,
@@ -68,4 +71,5 @@ export {
   FINDING_CATEGORIES,
   MAIN_BRANCHES,
   MAX_DIFF_BYTES,
+  MAX_JOB_DIFF_BYTES,
 };

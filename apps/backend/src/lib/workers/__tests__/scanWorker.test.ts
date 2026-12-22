@@ -31,6 +31,15 @@ jest.mock("../../../db/queries", () => ({
   getPreviousPRCommentId: jest.fn().mockResolvedValue(null),
   getOpenPRFindings: jest.fn().mockResolvedValue([]),
   getFindingRefs: jest.fn().mockResolvedValue(new Map()),
+  getUnreadPaths: jest.fn().mockResolvedValue([]),
+  saveUnreadPaths: jest.fn().mockResolvedValue(undefined),
+  recordScannedChanges: jest.fn().mockResolvedValue(undefined),
+  findScannedChanges: jest.fn().mockResolvedValue(null),
+  getScannedChangesByScan: jest.fn().mockResolvedValue([]),
+  getFindingsInFiles: jest.fn().mockResolvedValue([]),
+  saveInheritedFindings: jest.fn(async (_s: string, _r: string, issues: object[]) =>
+    issues.map((i, n) => ({...i, id: `inherited-${n}`})),
+  ),
   updateScanCommentId: jest.fn().mockResolvedValue(undefined),
   recordFailedAiUsage: jest.fn(),
   recordAiUsage: jest.fn().mockResolvedValue(undefined),
@@ -57,6 +66,12 @@ import {
   saveFindings,
   getFindingRefs,
   saveDefaultBranch,
+  getUnreadPaths,
+  saveUnreadPaths,
+  recordScannedChanges,
+  findScannedChanges,
+  getFindingsInFiles,
+  saveInheritedFindings,
 } from "../../../db/queries";
 import {
   postPRReview,
@@ -527,5 +542,154 @@ describe("processScanJob — merge block", () => {
 
     expect(setupBranchProtection).toHaveBeenCalledWith("acme/app", 42);
     expect(saveDefaultBranch).toHaveBeenCalledWith("acme/app", "trunk");
+  });
+});
+
+const CODE_DIFF = [
+  "diff --git a/src/api.ts b/src/api.ts",
+  "--- a/src/api.ts",
+  "+++ b/src/api.ts",
+  "@@ -1,1 +1,2 @@",
+  " const x = 1;",
+  "+const token = req.query.token;",
+].join("\n");
+
+const openIssue = (over: object = {}) => ({
+  id: "f-1", severity: "high", category: "xss", file_path: "src/api.ts", line_number: 2,
+  code_snippet: null, description: "d", fix_suggestion: "f", ...over,
+});
+
+const PRO_ORG = {id: "org-1", plan: "pro", subscription_status: "active", scan_month: "2026-07"};
+
+describe("processScanJob — changes an earlier scan already read", () => {
+  const job = {...baseJob, diff: CODE_DIFF} as ScanJobData;
+  const alreadyRead = (_repo: string, prints: string[]) =>
+    Promise.resolve(
+      prints.map((fingerprint) => ({
+        fingerprint, scan_id: "old", file_path: "src/api.ts", created_at: "2026-01-01T00:00:00Z",
+      })),
+    );
+
+  beforeEach(() => {
+    (getOrgByRepoId as jest.Mock).mockResolvedValue(PRO_ORG);
+    (tryClaimScan as jest.Mock).mockResolvedValue(true);
+    (findScannedChanges as jest.Mock).mockImplementation(alreadyRead);
+    (getFindingsInFiles as jest.Mock).mockResolvedValue([]);
+    (analyzeCode as jest.Mock).mockResolvedValue({
+      issues: [], summary: "clean", model_name: "m", paths_read: ["src/api.ts"], paths_unread: [],
+    });
+  });
+  afterEach(() => {
+    (findScannedChanges as jest.Mock).mockResolvedValue(null);
+  });
+
+  it("charges nothing, runs no scan, and still posts the check", async () => {
+    await processScanJob(job);
+
+    expect(tryClaimScan).not.toHaveBeenCalled();
+    expect(analyzeCode).not.toHaveBeenCalled();
+    expect(updateScanStatus).toHaveBeenCalledWith(
+      "scan-1", [], 0, "skipped", {failureReason: "already_scanned"},
+    );
+    expect(postCheckRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("turns the check red for an issue still open where the code was first scanned", async () => {
+    (getFindingsInFiles as jest.Mock).mockResolvedValue([openIssue({scan_id: "old"})]);
+
+    await processScanJob(job);
+
+    expect(saveInheritedFindings).toHaveBeenCalledWith(
+      "scan-1", "repo-1", [expect.objectContaining({duplicate_of: "f-1"})],
+    );
+    expect((postCheckRun as jest.Mock).mock.calls[0][2]).toHaveLength(1);
+    expect((postPRReview as jest.Mock).mock.calls[0][2]).toHaveLength(1);
+  });
+
+  it.each([
+    ["a person asked for the scan", {requestedByUser: true}],
+    ["the slot was claimed up front", {quotaAlreadyClaimed: true}],
+    ["part of the diff was left out", {omittedPaths: ["src/huge.ts"]}],
+    ["it is not a PR scan", {prNumber: undefined}],
+  ])("scans anyway when %s", async (_why, over) => {
+    await processScanJob({...job, ...over} as ScanJobData);
+    expect(analyzeCode).toHaveBeenCalled();
+  });
+
+  it("scans and charges as usual when the lookup fails", async () => {
+    (findScannedChanges as jest.Mock).mockRejectedValue(new Error("relation does not exist"));
+    await processScanJob(job);
+    expect(tryClaimScan).toHaveBeenCalled();
+    expect(analyzeCode).toHaveBeenCalled();
+  });
+
+  it("remembers only the files a completed scan read in full", async () => {
+    (findScannedChanges as jest.Mock).mockResolvedValue(null);
+    await processScanJob(job);
+    expect(recordScannedChanges).toHaveBeenCalledWith("repo-1", "scan-1", [
+      expect.objectContaining({path: "src/api.ts"}),
+    ]);
+
+    (recordScannedChanges as jest.Mock).mockClear();
+    (analyzeCode as jest.Mock).mockResolvedValue({
+      issues: [], summary: "", model_name: "m", paths_read: [], paths_unread: ["src/api.ts"],
+    });
+    await processScanJob(job);
+    expect(recordScannedChanges).not.toHaveBeenCalled();
+  });
+
+  it("remembers nothing for a scan the reaper closed", async () => {
+    (findScannedChanges as jest.Mock).mockResolvedValue(null);
+    (updateScanStatus as jest.Mock).mockResolvedValue(false);
+    await processScanJob(job);
+    expect(recordScannedChanges).not.toHaveBeenCalled();
+  });
+});
+
+describe("processScanJob — PRs too large to read in full", () => {
+  const read = (over: object) =>
+    (analyzeCode as jest.Mock).mockResolvedValue({
+      issues: [], summary: "", model_name: "m",
+      coverage: {filesTotal: 2, filesScanned: 1, truncated: true},
+      paths_read: ["src/a.ts"], paths_unread: ["src/big.ts"], ...over,
+    });
+
+  beforeEach(() => {
+    (getOrgByRepoId as jest.Mock).mockResolvedValue(PRO_ORG);
+    (tryClaimScan as jest.Mock).mockResolvedValue(true);
+    (getUnreadPaths as jest.Mock).mockResolvedValue([]);
+  });
+
+  it("passes the unread files to the check and never counts them as examined", async () => {
+    read({});
+    await processScanJob(baseJob);
+
+    expect((postCheckRun as jest.Mock).mock.calls[0][5]).toMatchObject({unreadPaths: ["src/big.ts"]});
+    expect(saveUnreadPaths).toHaveBeenCalledWith("scan-1", ["src/big.ts"]);
+    expect((updateScanStatus as jest.Mock).mock.calls.at(-1)[4].examinedPaths).toEqual(["src/a.ts"]);
+  });
+
+  it("keeps files unread by an earlier push on the list after a small push", async () => {
+    (getUnreadPaths as jest.Mock).mockResolvedValue(["src/big.ts"]);
+    read({coverage: undefined, paths_unread: []});
+    await processScanJob({...baseJob, incremental: true} as ScanJobData);
+    expect((postCheckRun as jest.Mock).mock.calls[0][5]).toMatchObject({unreadPaths: ["src/big.ts"]});
+  });
+
+  it("clears the list once the whole PR is read", async () => {
+    (getUnreadPaths as jest.Mock).mockResolvedValue(["src/big.ts"]);
+    read({coverage: undefined, paths_read: ["src/a.ts", "src/big.ts"], paths_unread: []});
+    await processScanJob(baseJob);
+    expect((postCheckRun as jest.Mock).mock.calls[0][5]).toBeUndefined();
+  });
+
+  it("carries an open issue in an unread file instead of listing it twice", async () => {
+    const known = openIssue({file_path: "src/big.ts", code_snippet: "const key = 'abcdefghijklmnop'"});
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([known]);
+    read({issues: [{...known, id: undefined}]});
+    await processScanJob(baseJob);
+
+    expect(saveFindings).not.toHaveBeenCalled();
+    expect((postCheckRun as jest.Mock).mock.calls[0][3]).toEqual([known]);
   });
 });

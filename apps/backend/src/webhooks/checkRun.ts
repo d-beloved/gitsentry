@@ -1,6 +1,6 @@
 import { getDiff } from "../lib/github";
 import { saveScan, getOrgByInstallationId } from "../db/queries";
-import { parseDiffStats, truncateDiff } from "../lib/differ";
+import { parseDiffStats, fitJobDiff } from "../lib/differ";
 import { dispatchScan } from "../lib/queue";
 
 /** Handles "Re-run" on our check run (Pro only). */
@@ -60,7 +60,7 @@ export async function handleCheckRun(payload: Record<string, unknown>): Promise<
     scanId: scan.id,
     repoId: scan.repo_id,
     repoFullName: repo.full_name as string,
-    diff: truncateDiff(diff),
+    ...fitJobDiff(diff),
     context: {
       repo: repo.full_name as string,
       branch,
@@ -72,6 +72,7 @@ export async function handleCheckRun(payload: Record<string, unknown>): Promise<
     commitSha: headSha,
     branch,
     triggerType: "pull_request",
+    requestedByUser: true,
   };
 
   console.log(

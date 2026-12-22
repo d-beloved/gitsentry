@@ -3,9 +3,10 @@ import {
   getFindingRefs,
   getLatestPRCommentScan,
   getOpenPRFindings,
+  getUnreadPaths,
   type PRCommentTarget,
 } from "../db/queries";
-import type {Finding} from "../../../../packages/scanner-contract/types";
+import type {Finding, ScanCoverage} from "../../../../packages/scanner-contract/types";
 
 function refLabel(ref: {trigger_type: string; trigger_ref: string}): string {
   if (ref.trigger_type === "pull_request") return `PR #${ref.trigger_ref}`;
@@ -25,6 +26,12 @@ export async function trackedElsewhere(findings: Finding[], prNumber: number): P
   return out;
 }
 
+/** Coverage as it stands for the whole PR: this scan's, plus files still unread from earlier pushes. */
+export function prCoverage(unreadPaths: string[], scan?: ScanCoverage): ScanCoverage | undefined {
+  if (!unreadPaths.length) return scan && {...scan, unreadPaths};
+  return {filesTotal: unreadPaths.length, filesScanned: 0, ...scan, truncated: true, unreadPaths};
+}
+
 export const REFRESH_SUMMARY = "Updated after findings were resolved or dismissed on the dashboard.";
 
 /**
@@ -33,10 +40,11 @@ export const REFRESH_SUMMARY = "Updated after findings were resolved or dismisse
  */
 export async function refreshPRComment(target: PRCommentTarget): Promise<boolean> {
   const current = await getLatestPRCommentScan(target.repoId, target.prNumber);
-  if (!current || current.status !== "complete") return false;
+  if (!current?.answered) return false;
 
   const open = await getOpenPRFindings(target.repoId, target.prNumber);
   const trackedIn = await trackedElsewhere(open, target.prNumber);
+  const unread = await getUnreadPaths(target.repoId, target.prNumber);
 
   await postPRReview(
     target.repoFullName,
@@ -47,7 +55,7 @@ export async function refreshPRComment(target: PRCommentTarget): Promise<boolean
     current.scanId,
     target.installationId,
     current.commentId,
-    undefined,
+    prCoverage(unread),
     trackedIn,
   );
   return true;

@@ -345,6 +345,9 @@ export async function saveDefaultBranch(repoFullName: string, branch: string): P
   if (error) throw new Error(`saveDefaultBranch: ${error.message}`);
 }
 
+/** Scans whose findings stand: those that ran, and repeats answered from an earlier scan. */
+const ANSWERED_SCAN = "status.eq.complete,failure_reason.eq.already_scanned";
+
 export type ScanStatus = "complete" | "failed" | "skipped";
 
 // 'skipped' reasons are benign (intentionally not run); 'failed' reasons are real pipeline errors.
@@ -353,6 +356,7 @@ export type ScanFailureReason =
   | "subscription_inactive"
   | "no_org"
   | "no_diff"
+  | "already_scanned"
   | "ai_error"
   | "pipeline_error";
 
@@ -461,6 +465,24 @@ export function recordFailedAiUsage(
 
 // Findings
 
+function findingColumns(issue: Finding) {
+  return {
+    severity: issue.severity,
+    category: issue.category,
+    file_path: issue.file_path,
+    line_number: issue.line_number ?? null,
+    code_snippet: issue.code_snippet ?? null,
+    description: issue.description,
+    fix_suggestion: issue.fix_suggestion,
+    affected_component: issue.affected_component ?? null,
+    exploitation_scenario: issue.exploitation_scenario ?? null,
+    impact: issue.impact ?? null,
+    evidence: issue.evidence ?? null,
+    confidence: issue.confidence ?? null,
+    attacker_profile: issue.attacker_profile ?? null,
+  };
+}
+
 export async function saveFindings(
   scanId: string,
   issues: Finding[],
@@ -500,19 +522,7 @@ export async function saveFindings(
     return {
       scan_id: scanId,
       repo_id: repoId,
-      severity: issue.severity,
-      category: issue.category,
-      file_path: issue.file_path,
-      line_number: issue.line_number ?? null,
-      code_snippet: issue.code_snippet ?? null,
-      description: issue.description,
-      fix_suggestion: issue.fix_suggestion,
-      affected_component: issue.affected_component ?? null,
-      exploitation_scenario: issue.exploitation_scenario ?? null,
-      impact: issue.impact ?? null,
-      evidence: issue.evidence ?? null,
-      confidence: issue.confidence ?? null,
-      attacker_profile: issue.attacker_profile ?? null,
+      ...findingColumns(issue),
       duplicate_of: linked ? match.canonicalId : null,
       is_false_positive: match?.kind === "dismissed",
     };
@@ -544,6 +554,157 @@ export async function saveFindings(
   }
 
   return saved;
+}
+
+/** Lists issues first found by another scan under this one, linked to the original. */
+export async function saveInheritedFindings(
+  scanId: string,
+  repoId: string,
+  issues: Finding[],
+): Promise<Finding[]> {
+  if (!issues.length) return [];
+  const {data, error} = await supabase
+    .from("findings")
+    .insert(
+      issues.map((issue) => ({
+        scan_id: scanId,
+        repo_id: repoId,
+        ...findingColumns(issue),
+        duplicate_of: issue.duplicate_of ?? null,
+      })),
+    )
+    .select("id");
+  if (error) throw new Error(`saveInheritedFindings: ${error.message}`);
+  return issues.map((issue, i) => ({...issue, id: (data as Array<{id: string}>)[i]?.id}));
+}
+
+export interface ScannedChange {
+  scan_id: string;
+  file_path: string;
+  fingerprint: string;
+  created_at: string;
+}
+
+export type ScannedFinding = Finding & {
+  scan_id: string;
+  is_stale?: boolean;
+};
+
+// Supabase returns at most this many rows, so a full page may be missing some.
+const ROW_LIMIT = 1000;
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+export async function recordScannedChanges(
+  repoId: string,
+  scanId: string,
+  changes: Array<{path: string; fingerprint: string}>,
+): Promise<void> {
+  for (const part of chunk(changes, 500)) {
+    const {error} = await supabase.from("scanned_changes").upsert(
+      part.map((c) => ({
+        repo_id: repoId,
+        scan_id: scanId,
+        file_path: c.path,
+        fingerprint: c.fingerprint,
+      })),
+      {onConflict: "repo_id,fingerprint,scan_id", ignoreDuplicates: true},
+    );
+    if (error) throw new Error(`recordScannedChanges: ${error.message}`);
+  }
+}
+
+/** Every earlier reading of these changes, or null as soon as one has never been read. */
+export async function findScannedChanges(
+  repoId: string,
+  fingerprints: string[],
+): Promise<ScannedChange[] | null> {
+  const rows: ScannedChange[] = [];
+  for (const part of chunk(fingerprints, 50)) {
+    const {data, error} = await supabase
+      .from("scanned_changes")
+      .select("scan_id, file_path, fingerprint, created_at")
+      .eq("repo_id", repoId)
+      .in("fingerprint", part)
+      .limit(ROW_LIMIT);
+    if (error) throw new Error(`findScannedChanges: ${error.message}`);
+    const found = (data ?? []) as ScannedChange[];
+    const seen = new Set(found.map((r) => r.fingerprint));
+    if (found.length >= ROW_LIMIT || part.some((f) => !seen.has(f))) return null;
+    rows.push(...found);
+  }
+  return rows;
+}
+
+export async function getScannedChangesByScan(
+  scanIds: string[],
+  filePaths: string[],
+): Promise<ScannedChange[]> {
+  const wanted = new Set(filePaths);
+  const rows: ScannedChange[] = [];
+  for (const scanId of scanIds) {
+    const {data, error} = await supabase
+      .from("scanned_changes")
+      .select("scan_id, file_path, fingerprint, created_at")
+      .eq("scan_id", scanId)
+      .limit(ROW_LIMIT);
+    if (error) throw new Error(`getScannedChangesByScan: ${error.message}`);
+    if ((data?.length ?? 0) >= ROW_LIMIT) throw new Error("getScannedChangesByScan: too many rows");
+    rows.push(...((data ?? []) as ScannedChange[]).filter((r) => wanted.has(r.file_path)));
+  }
+  return rows;
+}
+
+/** Findings these scans raised in these files, open or closed, false positives excluded. */
+export async function getFindingsInFiles(
+  scanIds: string[],
+  filePaths: string[],
+): Promise<ScannedFinding[]> {
+  const wanted = new Set(filePaths);
+  const rows: ScannedFinding[] = [];
+  for (const part of chunk(scanIds, 50)) {
+    const {data, error} = await supabase
+      .from("findings")
+      .select("*")
+      .in("scan_id", part)
+      .eq("is_false_positive", false)
+      .limit(ROW_LIMIT);
+    if (error) throw new Error(`getFindingsInFiles: ${error.message}`);
+    if ((data?.length ?? 0) >= ROW_LIMIT) throw new Error("getFindingsInFiles: too many rows");
+    rows.push(...((data ?? []) as ScannedFinding[]).filter((f) => wanted.has(f.file_path)));
+  }
+  return rows;
+}
+
+export async function saveUnreadPaths(scanId: string, paths: string[]): Promise<void> {
+  const {error} = await supabase.from("scans").update({unread_paths: paths}).eq("id", scanId);
+  if (error) throw new Error(`saveUnreadPaths: ${error.message}`);
+}
+
+/** Files of this PR its last answered scan left unread. Best-effort: [] when unknown. */
+export async function getUnreadPaths(
+  repoId: string,
+  prNumber: number,
+  excludeScanId?: string,
+): Promise<string[]> {
+  let q = supabase
+    .from("scans")
+    .select("unread_paths")
+    .eq("repo_id", repoId)
+    .eq("trigger_type", "pull_request")
+    .eq("trigger_ref", String(prNumber))
+    .or(ANSWERED_SCAN);
+  if (excludeScanId) q = q.neq("id", excludeScanId);
+  const {data, error} = await q.order("created_at", {ascending: false}).limit(1).maybeSingle();
+  if (error) {
+    console.error("[scans] getUnreadPaths failed:", error.message);
+    return [];
+  }
+  return (data as {unread_paths: string[] | null} | null)?.unread_paths ?? [];
 }
 
 export interface PRCommentTarget {
@@ -578,14 +739,14 @@ export async function getPRCommentTargets(scanIds: string[]): Promise<PRCommentT
   return [...out.values()];
 }
 
-/** The scan that owns the PR's current comment, with its status. */
+/** The scan that owns the PR's current comment, and whether that comment is a scan result. */
 export async function getLatestPRCommentScan(
   repoId: string,
   prNumber: number,
-): Promise<{scanId: string; commentId: number; status: string} | null> {
+): Promise<{scanId: string; commentId: number; answered: boolean} | null> {
   const {data} = await supabase
     .from("scans")
-    .select("id, gh_comment_id, status")
+    .select("id, gh_comment_id, status, failure_reason")
     .eq("repo_id", repoId)
     .eq("trigger_type", "pull_request")
     .eq("trigger_ref", String(prNumber))
@@ -593,8 +754,15 @@ export async function getLatestPRCommentScan(
     .order("created_at", {ascending: false})
     .limit(1)
     .maybeSingle();
-  const row = data as {id: string; gh_comment_id: number; status: string} | null;
-  return row ? {scanId: row.id, commentId: row.gh_comment_id, status: row.status} : null;
+  const row = data as {
+    id: string; gh_comment_id: number; status: string; failure_reason: string | null;
+  } | null;
+  if (!row) return null;
+  return {
+    scanId: row.id,
+    commentId: row.gh_comment_id,
+    answered: row.status === "complete" || row.failure_reason === "already_scanned",
+  };
 }
 
 /** The PR or branch each listed finding came from, keyed by finding id. */
@@ -647,41 +815,42 @@ async function getDedupeCandidates(
   }));
 }
 
+/** The PR's last scan with a result, and the commit it covered. */
 export async function getLastPRScanResult(
-  repoFullName: string,
+  repoGithubId: number,
   prNumber: number,
-): Promise<{findingsCount: number} | null> {
+): Promise<{findingsCount: number; commitSha: string | null} | null> {
   const {data: repo} = await supabase
     .from("repos")
     .select("id")
-    .eq("full_name", repoFullName)
-    .single();
+    .eq("github_id", repoGithubId)
+    .maybeSingle();
 
   if (!repo) return null;
 
   const {data} = await supabase
     .from("scans")
-    .select("findings_count")
+    .select("findings_count, commit_sha")
     .eq("repo_id", (repo as {id: string}).id)
     .eq("trigger_type", "pull_request")
     .eq("trigger_ref", String(prNumber))
-    .eq("status", "complete")
+    .or(ANSWERED_SCAN)
     .order("created_at", {ascending: false})
     .limit(1)
-    .single();
+    .maybeSingle();
 
-  const row = data as {findings_count: number | null} | null;
+  const row = data as {findings_count: number | null; commit_sha: string | null} | null;
   if (!row) return null;
-  return {findingsCount: row.findings_count ?? 0};
+  return {findingsCount: row.findings_count ?? 0, commitSha: row.commit_sha};
 }
 
 export async function getPreviousPRCommentId(
   repoId: string,
   prNumber: number,
-): Promise<{commentId: number; hadFindings: boolean} | null> {
+): Promise<{commentId: number; /** Something the next result must overwrite. */ hadFindings: boolean} | null> {
   const {data} = await supabase
     .from("scans")
-    .select("gh_comment_id, findings_count")
+    .select("gh_comment_id, findings_count, status")
     .eq("repo_id", repoId)
     .eq("trigger_type", "pull_request")
     .eq("trigger_ref", String(prNumber))
@@ -689,9 +858,13 @@ export async function getPreviousPRCommentId(
     .order("created_at", {ascending: false})
     .limit(1)
     .single();
-  const row = data as {gh_comment_id: number | null; findings_count: number | null} | null;
+  const row = data as {
+    gh_comment_id: number | null; findings_count: number | null; status: string;
+  } | null;
   if (!row?.gh_comment_id) return null;
-  return {commentId: row.gh_comment_id, hadFindings: (row.findings_count ?? 0) > 0};
+  // A skipped scan's comment says why nothing ran, so the next result must replace it.
+  const hadFindings = (row.findings_count ?? 0) > 0 || row.status === "skipped";
+  return {commentId: row.gh_comment_id, hadFindings};
 }
 
 export async function updateScanCommentId(
@@ -754,7 +927,7 @@ async function markStaleFindings(
     .eq("repo_id", (scan as {repo_id: string; trigger_ref: string; trigger_type: string}).repo_id)
     .eq("trigger_ref", (scan as {repo_id: string; trigger_ref: string; trigger_type: string}).trigger_ref)
     .eq("trigger_type", (scan as {repo_id: string; trigger_ref: string; trigger_type: string}).trigger_type)
-    .eq("status", "complete")
+    .or(ANSWERED_SCAN)
     .neq("id", scanId);
 
   if (!prevScans?.length) return;
@@ -814,7 +987,7 @@ export async function getOpenPRFindings(
     .eq("repo_id", repoId)
     .eq("trigger_type", "pull_request")
     .eq("trigger_ref", String(prNumber))
-    .eq("status", "complete");
+    .or(ANSWERED_SCAN);
   if (excludeScanId) scansQ = scansQ.neq("id", excludeScanId);
   const {data: priorScans, error: scansError} = await scansQ;
   if (scansError) throw new Error(`getOpenPRFindings: ${scansError.message}`);

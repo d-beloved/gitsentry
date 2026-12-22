@@ -13,7 +13,9 @@ import {
   type SkippedScanReason,
 } from "../github";
 import { resolveSecurityContext } from "../securityContext";
-import { extractScannablePaths } from "../differ";
+import { extractScannablePaths, fingerprintChanges } from "../differ";
+import { isSameIssue } from "../dedupe";
+import { findRepeat } from "../repeatScan";
 import {
   saveFindings,
   updateScanStatus,
@@ -30,9 +32,13 @@ import {
   markScanStarted,
   getScanRefundState,
   saveDefaultBranch,
+  saveInheritedFindings,
+  recordScannedChanges,
+  getUnreadPaths,
+  saveUnreadPaths,
 } from "../../db/queries";
 import { notifyIfNeeded, notifyScanFailure } from "../notifier";
-import { trackedElsewhere } from "../prComment";
+import { prCoverage, trackedElsewhere } from "../prComment";
 import { isLapsedSubscription } from "../entitlement";
 import type { ScanJobData, Finding } from "../../../../../packages/scanner-contract/types";
 
@@ -65,6 +71,68 @@ function releaseCheck(
   if (target.prNumber == null || !target.commitSha || !hasRequiredCheck(org)) return;
   postSkippedCheckRun(repoFullName, target.commitSha, installationId, reason, quota).catch(
     (err: Error) => console.error(`[worker] postSkippedCheckRun(${reason}) failed:`, err.message),
+  );
+}
+
+export const REPEAT_SUMMARY =
+  "Every change here was already read by an earlier scan, so its results still stand and no scan was used.";
+
+/** Answers a PR push from earlier scans when nothing in it is new. False means it must be scanned. */
+async function answerFromEarlierScans(
+  data: ScanJobData & {prNumber: number},
+  isPro: boolean,
+): Promise<boolean> {
+  const {scanId, repoId, repoFullName, diff, installationId, prNumber, commitSha, incremental} = data;
+
+  let priorOpen: Finding[];
+  let inherited: Finding[];
+  try {
+    priorOpen = await getOpenPRFindings(repoId, prNumber, scanId);
+    const repeat = await findRepeat(repoId, diff, priorOpen);
+    if (!repeat) return false;
+    inherited = await saveInheritedFindings(scanId, repoId, repeat.inherited);
+  } catch (err) {
+    console.error(`[worker] Repeat check failed for ${scanId} — scanning:`, (err as Error).message);
+    return false;
+  }
+
+  const unread = incremental ? await getUnreadPaths(repoId, prNumber, scanId) : [];
+  if (unread.length) await saveUnread(scanId, unread);
+  const recorded = await updateScanStatus(scanId, inherited, 0, "skipped", {
+    failureReason: "already_scanned",
+  });
+  if (!recorded) return true;
+  console.log(`[worker] Scan ${scanId} skipped: every change already scanned`);
+
+  const coverage = prCoverage(unread);
+  if (commitSha && isPro) {
+    await postCheckRun(repoFullName, commitSha, inherited, priorOpen, installationId, coverage).catch(
+      (err: Error) => console.error("[worker] check run failed:", err.message),
+    );
+  }
+  try {
+    const existing = await getPreviousPRCommentId(repoId, prNumber);
+    const nothingToSay = !inherited.length && !priorOpen.length && !unread.length;
+    if (existing && nothingToSay && !existing.hadFindings) return true;
+    const trackedIn = await trackedElsewhere([...inherited, ...priorOpen], prNumber);
+    const commentId = await withTimeout(
+      postPRReview(
+        repoFullName, prNumber, inherited, priorOpen, REPEAT_SUMMARY, scanId, installationId,
+        existing?.commentId ?? null, coverage, trackedIn,
+      ),
+      30_000,
+      "postPRReview",
+    );
+    await updateScanCommentId(scanId, commentId);
+  } catch (err) {
+    console.error("[worker] repeat comment failed:", (err as Error).message);
+  }
+  return true;
+}
+
+function saveUnread(scanId: string, paths: string[]): Promise<void> {
+  return saveUnreadPaths(scanId, paths).catch((err: Error) =>
+    console.error("[worker] saveUnreadPaths failed:", err.message),
   );
 }
 
@@ -141,6 +209,10 @@ export async function processScanJob(
       // A Bull retry must not consume a second slot.
       const alreadyClaimed = await scanQuotaAlreadyClaimed(scanId);
       if (!alreadyClaimed) {
+        // Before the claim, so a repeat costs nothing and is still answered when the quota is used up.
+        const mayRepeat = prNumber != null && !data.requestedByUser && !data.omittedPaths?.length;
+        if (mayRepeat && (await answerFromEarlierScans({...data, prNumber}, isPro))) return;
+
         const claimed = await tryClaimScan(
           org.id, scanLimit, org.plan ?? "free", org.scan_month ?? null,
           !!org.paddle_subscription_id,
@@ -195,10 +267,11 @@ export async function processScanJob(
       );
     }
 
-    const { issues, summary, tokens_in, tokens_out, model_name, coverage } = await analyzeCode(diff, {
+    const result = await analyzeCode(diff, {
       ...context,
       repoSecurityContext,
-    }, { classification });
+    }, { classification, omittedPaths: data.omittedPaths });
+    const { summary, tokens_in, tokens_out, model_name } = result;
 
     recordAiUsage({
       surface: "pr_scan",
@@ -209,13 +282,12 @@ export async function processScanJob(
       repoId,
     }).catch((err: Error) => console.error("[worker] recordAiUsage(pr_scan) failed:", err.message));
 
-    // A `synchronize` scan reads only the incremental diff, usually a slice of the PR.
-    const examinedPaths = extractScannablePaths(diff);
+    // A `synchronize` scan reads only the incremental diff, usually a slice of the PR,
+    // and a large PR may not be read in full.
+    const examinedPaths = result.paths_read ?? extractScannablePaths(diff);
+    const unreadNow = result.paths_unread ?? [];
 
-    const [saved, previousComment, priorOpen] = await Promise.all([
-      issues.length > 0
-        ? saveFindings(scanId, issues)
-        : Promise.resolve([] as Awaited<ReturnType<typeof saveFindings>>),
+    const [previousComment, priorOpen, unreadBefore] = await Promise.all([
       prNumber != null ? getPreviousPRCommentId(repoId, prNumber) : Promise.resolve(null),
       prNumber != null
         ? getOpenPRFindings(repoId, prNumber, scanId).catch((err: Error) => {
@@ -223,7 +295,22 @@ export async function processScanJob(
             return [] as Finding[];
           })
         : Promise.resolve([] as Finding[]),
+      // One hunk of a file doesn't make up for the rest of it, so only a full diff clears these.
+      prNumber != null && data.incremental
+        ? getUnreadPaths(repoId, prNumber, scanId)
+        : Promise.resolve([] as string[]),
     ]);
+    const unread = [...new Set([...unreadBefore, ...unreadNow])];
+    const coverage = prCoverage(unread, result.coverage);
+
+    // Secrets are still pattern-matched in unread files, whose open findings carry over below:
+    // don't list those again.
+    const unreadFiles = new Set(unreadNow);
+    const issues = result.issues.filter(
+      (issue) =>
+        !unreadFiles.has(issue.file_path) || !priorOpen.some((prior) => isSameIssue(issue, prior)),
+    );
+    const saved = issues.length > 0 ? await saveFindings(scanId, issues) : [];
 
     // An issue already dismissed elsewhere stays off this PR too.
     const findings = saved.filter((f) => !f.is_false_positive);
@@ -232,7 +319,9 @@ export async function processScanJob(
     const examined = new Set(examinedPaths);
     const reportedNow = new Set(findings.map((f) => f.file_path));
     const carried = priorOpen.filter(
-      (f) => !examined.has(f.file_path) && !reportedNow.has(f.file_path),
+      (f) =>
+        !examined.has(f.file_path) &&
+        (!reportedNow.has(f.file_path) || unreadFiles.has(f.file_path)),
     );
 
     if (carried.length) {
@@ -253,6 +342,7 @@ export async function processScanJob(
       const skipCleanUpdate =
         findings.length === 0 &&
         carried.length === 0 &&
+        unread.length === 0 &&
         !!existingCommentId &&
         !commentShowsFindings;
       if (!skipCleanUpdate) {
@@ -292,17 +382,26 @@ export async function processScanJob(
         .catch((err: Error) =>
           console.error("[worker] lazy branch protection setup failed:", err.message),
         );
-      postCheckRun(repoFullName, commitSha, findings, carried, installationId).catch((err: Error) =>
+      postCheckRun(repoFullName, commitSha, findings, carried, installationId, coverage).catch((err: Error) =>
         console.error("[worker] check run failed:", err.message),
       );
     }
 
-    await updateScanStatus(scanId, findings, Date.now() - startedAt, "complete", {
+    if (unread.length) await saveUnread(scanId, unread);
+    const completed = await updateScanStatus(scanId, findings, Date.now() - startedAt, "complete", {
       tokensIn: tokens_in ?? 0,
       tokensOut: tokens_out ?? 0,
       modelName: model_name,
       examinedPaths,
     });
+
+    // Only what a finished scan read in full may excuse a later push from being scanned.
+    if (completed && result.paths_read?.length) {
+      const read = new Set(result.paths_read);
+      await recordScannedChanges(
+        repoId, scanId, fingerprintChanges(diff).filter((c) => read.has(c.path)),
+      ).catch((err: Error) => console.error("[worker] recordScannedChanges failed:", err.message));
+    }
   } catch (err) {
     const errorMessage = err instanceof Error ? (err.stack ?? err.message) : String(err);
     console.error(`[worker] Scan ${scanId} failed:`, errorMessage);

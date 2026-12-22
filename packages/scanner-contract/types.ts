@@ -79,6 +79,8 @@ export interface ScanCoverage {
   filesTotal: number;
   filesScanned: number;
   truncated: boolean;
+  /** Changed files no scan of this PR has read in full, including ones left from earlier pushes. */
+  unreadPaths?: string[];
 }
 
 export interface AIAnalysisResult {
@@ -86,6 +88,9 @@ export interface AIAnalysisResult {
   summary: string;
   scan_mode?: ScanMode;
   coverage?: ScanCoverage;
+  /** Files read in full, and files left out or cut short. Absent when the diff could not be parsed. */
+  paths_read?: string[];
+  paths_unread?: string[];
   tokens_in?: number;
   tokens_out?: number;
   /** Cached prompt tokens: a subset of tokens_in, not an addition to it. */
@@ -128,4 +133,10 @@ export interface ScanJobData {
   triggerType: string;
   // Caller already claimed a quota slot; the worker skips its own claim to avoid double-counting.
   quotaAlreadyClaimed?: boolean;
+  /** Changed files left out of `diff` to keep the job small. */
+  omittedPaths?: string[];
+  /** `diff` covers only what was pushed since the PR's last scan. */
+  incremental?: boolean;
+  /** A person asked for this scan, so it always runs. */
+  requestedByUser?: boolean;
 }

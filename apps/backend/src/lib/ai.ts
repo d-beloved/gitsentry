@@ -1,4 +1,4 @@
-import { extractScannerInput, extractScannablePaths } from "./differ";
+import { extractScannerInput, type ExtractedDiff } from "./differ";
 import { detectSecretsInDiff, mergeSecretFindings } from "./secretsDetector";
 import { verifyFindings } from "./verifier";
 import { withAIDeadline, aiTimeoutMsFor } from "./aiDeadline";
@@ -316,7 +316,11 @@ export async function classifyProject(
 export async function analyzeCode(
   diff: string,
   context: ScanContext,
-  options: { mode?: "diff_scan" | "security_sweep"; classification?: ProjectClassification } = {},
+  options: {
+    mode?: "diff_scan" | "security_sweep";
+    classification?: ProjectClassification;
+    omittedPaths?: string[];
+  } = {},
 ): Promise<AIAnalysisResult> {
   const mode = options.mode === "security_sweep" ? "security_sweep" : "diff_scan";
   const classification = options.classification;
@@ -325,8 +329,9 @@ export async function analyzeCode(
   const extraBody = mode === "security_sweep" ? rt.sweepExtraBody : rt.scanExtraBody;
   let input: string;
   let coverage: ScanCoverage | undefined;
+  let extracted: ExtractedDiff | undefined;
   if (mode === "diff_scan") {
-    const extracted = extractScannerInput(diff);
+    extracted = extractScannerInput(diff, undefined, options.omittedPaths);
     input = extracted.text;
     coverage = extracted.coverage;
     if (coverage.truncated) {
@@ -374,9 +379,9 @@ export async function analyzeCode(
   {
     const rawIssues = Array.isArray(parsed.issues) ? parsed.issues : [];
 
-    // Hallucination guard: drop findings for files not in the diff. An empty
-    // list means paths are unknown, so fail open.
-    const scannablePaths = mode === "diff_scan" ? extractScannablePaths(diff) : [];
+    // Hallucination guard: drop findings for files the model was not shown. An
+    // empty list means paths are unknown, so fail open.
+    const scannablePaths = extracted?.shownPaths ?? [];
 
     const classifierTestPaths = classification?.test_paths ?? [];
     // The prompt lists every category (cache stability), so exclusions are enforced here.
@@ -433,6 +438,9 @@ export async function analyzeCode(
       summary: parsed.summary || "Analysis complete.",
       scan_mode: mode,
       coverage,
+      ...(extracted?.parsed
+        ? { paths_read: extracted.readPaths, paths_unread: extracted.unreadPaths }
+        : {}),
       tokens_in: tokensIn + verifyTokensIn,
       tokens_out: tokensOut + verifyTokensOut,
       cached_tokens: cachedTokens,

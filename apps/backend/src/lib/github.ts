@@ -41,17 +41,43 @@ export async function getDiff(
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
 
-  const response = await octokit.request(
-    "GET /repos/{owner}/{repo}/pulls/{pull_number}",
-    {
-      owner,
-      repo,
-      pull_number: prNumber,
-      headers: {accept: "application/vnd.github.v3.diff"},
-    },
-  );
+  try {
+    const response = await octokit.request(
+      "GET /repos/{owner}/{repo}/pulls/{pull_number}",
+      {
+        owner,
+        repo,
+        pull_number: prNumber,
+        headers: {accept: "application/vnd.github.v3.diff"},
+      },
+    );
+    return response.data as unknown as string;
+  } catch (err) {
+    // GitHub refuses a PR's diff past 300 files or 20,000 lines, but still compares its commits.
+    if ((err as {status?: number}).status !== 406) throw err;
+    const pr = await getPullRequest(repoFullName, prNumber, installationId);
+    return getIncrementalDiff(repoFullName, pr.baseSha, pr.headSha, installationId);
+  }
+}
 
-  return response.data as unknown as string;
+export interface PullRequestState {
+  headSha: string;
+  baseSha: string;
+}
+
+export async function getPullRequest(
+  repoFullName: string,
+  prNumber: number,
+  installationId: number,
+): Promise<PullRequestState> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const {data} = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+    owner,
+    repo,
+    pull_number: prNumber,
+  });
+  return {headSha: data.head.sha, baseSha: data.base.sha};
 }
 
 export async function getIncrementalDiff(
@@ -171,11 +197,24 @@ function formatFooter(summary: string, scanId: string, isUpdate: boolean): strin
   return footer;
 }
 
+function unreadCount(coverage?: ScanCoverage): number {
+  if (!coverage) return 0;
+  return coverage.unreadPaths?.length ?? Math.max(0, coverage.filesTotal - coverage.filesScanned);
+}
+
+function describeUnread(coverage: ScanCoverage): string {
+  const n = unreadCount(coverage);
+  const shown = (coverage.unreadPaths ?? []).slice(0, 10).map(codeSpan);
+  const more = n - shown.length;
+  const list = shown.length ? `: ${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : "";
+  return `${n} changed file${n !== 1 ? "s" : ""} in this PR ${n !== 1 ? "were" : "was"} not fully read, because the PR is too large for one scan${list}.`;
+}
+
 function formatCoverageNote(coverage?: ScanCoverage): string {
-  if (!coverage?.truncated) return "";
-  if (coverage.filesScanned < coverage.filesTotal) {
-    return `> ⚠️ **Partial scan** — this PR exceeded the diff size budget. Scanned ${coverage.filesScanned} of ${coverage.filesTotal} changed files (docs/style files are dropped first).\n\n`;
+  if (coverage && unreadCount(coverage) > 0) {
+    return `> ⚠️ **Partial scan** — ${describeUnread(coverage)} Docs and style files are dropped first. Smaller PRs are read in full.\n\n`;
   }
+  if (!coverage?.truncated) return "";
   return `> ⚠️ Large PR — surrounding context lines were reduced to fit the diff size budget. All ${coverage.filesTotal} changed files were scanned.\n\n`;
 }
 
@@ -245,7 +284,9 @@ export function formatReviewBody(
       body += `**No new security issues** in this PR.\n\n`;
       body += formatTrackedElsewhere(tracked);
     } else {
-      body += `**No security issues found** in this PR. ✅\n\n`;
+      body += unreadCount(coverage) > 0
+        ? `**No security issues found** in the files that were read.\n\n`
+        : `**No security issues found** in this PR. ✅\n\n`;
     }
     body += formatFooter(summary, scanId, isUpdate);
     return body;
@@ -329,6 +370,7 @@ export async function postCheckRun(
   /** Still-open earlier findings; the gate must count them or an unrelated commit turns it green. */
   carried: Finding[],
   installationId: number,
+  coverage?: ScanCoverage,
 ): Promise<void> {
   const octokit = await getOctokit(installationId);
   const [owner, repo] = repoFullName.split("/");
@@ -339,7 +381,14 @@ export async function postCheckRun(
   let title: string;
   let summary: string;
 
-  if (total === 0) {
+  const partial = coverage && unreadCount(coverage) > 0 ? describeUnread(coverage) : "";
+
+  if (total === 0 && partial) {
+    // Neutral still lets the PR merge, but never shows a green tick over code nobody read.
+    conclusion = "neutral";
+    title = "Partial scan: no issues in the files read";
+    summary = `Gitsentry.dev found no security issues in the files it read. ${partial}\n\nSmaller PRs are read in full.`;
+  } else if (total === 0) {
     conclusion = "success";
     title = "No security issues found";
     summary = "Gitsentry.dev scanned this PR and found no security issues.";
@@ -351,6 +400,7 @@ export async function postCheckRun(
       "To dismiss a false positive, visit your [Gitsentry dashboard](" +
       PRODUCT_URL +
       "/dashboard).";
+    if (partial) summary += `\n\n**Partial scan:** ${partial}`;
   }
 
   await octokit.request("POST /repos/{owner}/{repo}/check-runs", {

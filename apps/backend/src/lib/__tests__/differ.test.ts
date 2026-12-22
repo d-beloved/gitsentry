@@ -1,4 +1,6 @@
 import {
+  fitJobDiff,
+  fingerprintChanges,
   parseDiffStats,
   truncateDiff,
   extractScannablePaths,
@@ -212,15 +214,78 @@ describe("extractScannerInput", () => {
     expect(codeOnly.coverage.filesScanned).toBeLessThan(codeOnly.coverage.filesTotal);
   });
 
-  it("never returns zero files when a single file exceeds the budget", () => {
-    const { text, coverage } = extractScannerInput(MIXED_CODE_DOCS_DIFF, 80);
-    expect(coverage.filesScanned).toBeGreaterThanOrEqual(1);
-    expect(text.length).toBeGreaterThan(0);
+  it("shows the start of a file too big for the budget, without counting it as read", () => {
+    const { text, coverage, shownPaths, readPaths, unreadPaths } = extractScannerInput(MIXED_CODE_DOCS_DIFF, 80);
+    expect(text).toContain("src/api.js");
+    expect(shownPaths).toEqual(["src/api.js"]);
+    expect(readPaths).toEqual([]);
+    expect(unreadPaths).toContain("src/api.js");
+    expect(coverage).toEqual({ filesTotal: 2, filesScanned: 0, truncated: true });
   });
 
   it("reports full coverage when nothing is truncated", () => {
     const { coverage } = extractScannerInput(MIXED_CODE_DOCS_DIFF);
     expect(coverage).toEqual({ filesTotal: 2, filesScanned: 2, truncated: false });
+  });
+});
+
+const fileDiff = (path: string, lines: string[], at = 1) =>
+  [
+    `diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`,
+    `@@ -${at},1 +${at},${lines.length + 1} @@`, " const base = 0;", ...lines.map((l) => `+${l}`), "",
+  ].join("\n");
+
+describe("large PRs", () => {
+  const files = Array.from({length: 40}, (_, i) =>
+    fileDiff(`src/f${i}.ts`, Array.from({length: 60}, (_, n) => `const v${n} = "${"x".repeat(80)}";`)),
+  );
+
+  it("counts every file in a diff larger than the budget", () => {
+    const {coverage, readPaths, unreadPaths} = extractScannerInput(files.join(""), 60_000);
+    expect(coverage).toMatchObject({filesTotal: 40, truncated: true, filesScanned: readPaths.length});
+    expect(readPaths.length).toBeGreaterThan(0);
+    expect(readPaths.length + unreadPaths.length).toBe(40);
+  });
+
+  it("doesn't let one huge file crowd out the ones after it", () => {
+    const huge = fileDiff("src/a.ts", Array.from({length: 500}, () => "x".repeat(100)));
+    const {readPaths, unreadPaths} = extractScannerInput(huge + fileDiff("src/b.ts", ["const b = 1;"]), 5_000);
+    expect(readPaths).toEqual(["src/b.ts"]);
+    expect(unreadPaths).toEqual(["src/a.ts"]);
+  });
+
+  it("keeps whole files in the job and reports the rest as unread", () => {
+    const {diff, omittedPaths} = fitJobDiff(files.join(""), 100_000);
+    expect(diff.length).toBeLessThanOrEqual(100_000);
+    const kept = extractScannablePaths(diff);
+    expect(kept.length + omittedPaths.length).toBe(40);
+    expect(extractScannerInput(diff, 1_000_000, omittedPaths).coverage).toEqual({
+      filesTotal: 40, filesScanned: kept.length, truncated: true,
+    });
+  });
+});
+
+describe("fingerprintChanges", () => {
+  const prints = (d: string) => fingerprintChanges(d).map((c) => c.fingerprint);
+
+  it("recognises the same change at a different line", () => {
+    expect(prints(fileDiff("src/a.ts", ["const a = 1;"], 1))).toEqual(
+      prints(fileDiff("src/a.ts", ["const a = 1;"], 90)),
+    );
+  });
+
+  it("tells apart different code, files, and direction", () => {
+    const added = fileDiff("src/a.ts", ["const a = 1;"]);
+    expect(new Set([
+      ...prints(added),
+      ...prints(fileDiff("src/a.ts", ["const a = 2;"])),
+      ...prints(fileDiff("src/b.ts", ["const a = 1;"])),
+      ...prints(added.replace("+const a", "-const a").replace("-1,1 +1,2", "-1,2 +1,1")),
+    ]).size).toBe(4);
+  });
+
+  it("ignores files the scanner skips", () => {
+    expect(prints(fileDiff("yarn.lock", ["x@1:"]))).toEqual([]);
   });
 });
 

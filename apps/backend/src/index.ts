@@ -7,6 +7,7 @@ import rescanRouter from "./api/rescan";
 import evalRouter from "./api/eval";
 import prCommentRouter from "./api/prComment";
 import {startClaimPurge, startReaper, startRepoPurge} from "./lib/reaper";
+import {startSettleQueue} from "./lib/settle";
 import {startAiSettingsSync} from "./lib/aiSettings";
 
 // Log a stray rejection instead of letting it kill in-flight inline scans.
@@ -71,6 +72,7 @@ const PORT = process.env.PORT || 3200;
 app.listen(PORT, () => {
   console.log(`Gitsentry.dev backend listening on port ${PORT}`);
   console.log(`Webhook endpoint: POST http://localhost:${PORT}/webhook`);
+  startSettleQueue();
   startReaper();
   startClaimPurge();
   startRepoPurge();

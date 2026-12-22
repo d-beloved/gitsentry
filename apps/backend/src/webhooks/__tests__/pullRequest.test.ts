@@ -24,11 +24,13 @@ jest.mock("../../db/queries", () => ({
 jest.mock("../../lib/queue", () => ({
   dispatchScan: jest.fn(),
 }));
+jest.mock("../../lib/settle", () => ({deferScan: jest.fn().mockResolvedValue(false)}));
 
 import { handlePR } from "../pullRequest";
-import { getDiff, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
-import { getOrgByInstallationId, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
+import { getDiff, getIncrementalDiff, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
+import { getOrgByInstallationId, getLastPRScanResult, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
 import { dispatchScan } from "../../lib/queue";
+import { deferScan } from "../../lib/settle";
 
 const PRO = {id: "org-1", plan: "pro", subscription_status: "active"};
 const FREE = {id: "org-1", plan: "free", subscription_status: "active"};
@@ -223,5 +225,44 @@ describe("handlePR — concurrent deliveries for one commit", () => {
     const key = (claimWebhookKey as jest.Mock).mock.calls[0][0];
     expect(key).toMatch(/^pr-commit:.+:abc1234$/);
     expect(releaseWebhookKey).toHaveBeenCalledWith(key);
+  });
+});
+
+describe("handlePR — pushes to an open PR", () => {
+  const push = () => payload({action: "synchronize"});
+
+  beforeEach(() => {
+    (deferScan as jest.Mock).mockResolvedValue(false);
+    (getLastPRScanResult as jest.Mock).mockResolvedValue({findingsCount: 0, commitSha: "last111"});
+    (getIncrementalDiff as jest.Mock).mockResolvedValue(CODE_DIFF);
+  });
+
+  it("holds a push instead of scanning it at once", async () => {
+    (deferScan as jest.Mock).mockResolvedValue(true);
+    await handlePR(push());
+    expect(deferScan).toHaveBeenCalledWith(expect.objectContaining({prNumber: 7, headSha: "abc1234"}));
+    expect(saveScan).not.toHaveBeenCalled();
+  });
+
+  it("never holds a newly opened PR", async () => {
+    await handlePR(payload());
+    expect(deferScan).not.toHaveBeenCalled();
+    expect(dispatchScan).toHaveBeenCalled();
+  });
+
+  it("scans everything since the last scanned commit, so grouped pushes are all covered", async () => {
+    await handlePR(push());
+    expect(getIncrementalDiff).toHaveBeenCalledWith("acme/app", "last111", "abc1234", 42);
+    expect((dispatchScan as jest.Mock).mock.calls[0][0]).toMatchObject({incremental: true});
+  });
+
+  it.each([
+    ["no scan of this PR has a result", () => (getLastPRScanResult as jest.Mock).mockResolvedValue(null)],
+    ["the old commit is gone", () => (getIncrementalDiff as jest.Mock).mockRejectedValue(new Error("404"))],
+  ])("scans the whole PR when %s", async (_why, arrange) => {
+    arrange();
+    await handlePR(push());
+    expect(getDiff).toHaveBeenCalled();
+    expect((dispatchScan as jest.Mock).mock.calls[0][0]).toMatchObject({incremental: false});
   });
 });

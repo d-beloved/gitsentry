@@ -20,24 +20,28 @@ function workerConcurrency(): number {
   return parsed;
 }
 
+export function createQueue<T>(name: string, redisUrl: string): Bull.Queue<T> {
+  const isTLS = redisUrl.startsWith("rediss://");
+  // Verify TLS by default; self-signed managed Redis must opt out explicitly.
+  const rejectUnauthorized = process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false";
+  return new Bull<T>(name, redisUrl, {
+    redis: {
+      maxRetriesPerRequest: null,
+      enableReadyCheck: false,
+      ...(isTLS ? { tls: { rejectUnauthorized } } : {}),
+    },
+    defaultJobOptions: {
+      attempts: 3,
+      backoff: { type: "exponential", delay: 5000 },
+      removeOnComplete: 100,
+      removeOnFail: 200,
+    },
+  });
+}
+
 if (process.env.REDIS_URL) {
   try {
-    const isTLS = process.env.REDIS_URL.startsWith("rediss://");
-    // Verify TLS by default; self-signed managed Redis must opt out explicitly.
-    const rejectUnauthorized = process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false";
-    scanQueue = new Bull<ScanJobData>("scan", process.env.REDIS_URL, {
-      redis: {
-        maxRetriesPerRequest: null,
-        enableReadyCheck: false,
-        ...(isTLS ? { tls: { rejectUnauthorized } } : {}),
-      },
-      defaultJobOptions: {
-        attempts: 3,
-        backoff: { type: "exponential", delay: 5000 },
-        removeOnComplete: 100,
-        removeOnFail: 200,
-      },
-    });
+    scanQueue = createQueue<ScanJobData>("scan", process.env.REDIS_URL);
 
     scanQueue.on("error", (err) => console.error("[queue] Bull error:", err.message));
     scanQueue.on("failed", (job, err) =>

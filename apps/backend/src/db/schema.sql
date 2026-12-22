@@ -67,6 +67,9 @@ ALTER TABLE scans ADD COLUMN IF NOT EXISTS error_detail TEXT;
 ALTER TABLE scans ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
 ALTER TABLE scans ADD COLUMN IF NOT EXISTS reaped_at  TIMESTAMPTZ;
 
+-- Files of a large PR no scan has read in full yet.
+ALTER TABLE scans ADD COLUMN IF NOT EXISTS unread_paths TEXT[];
+
 CREATE INDEX IF NOT EXISTS idx_scans_pending_reaper
   ON scans (created_at)
   WHERE status = 'pending';
@@ -149,6 +152,20 @@ CREATE TABLE IF NOT EXISTS webhook_claims (
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_claims_created_at ON webhook_claims(created_at);
 ALTER TABLE webhook_claims ENABLE ROW LEVEL SECURITY;
+
+-- Changes a completed scan has read, so they are not scanned and charged twice. Service role only.
+CREATE TABLE IF NOT EXISTS scanned_changes (
+  repo_id      UUID NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  fingerprint  TEXT NOT NULL,
+  scan_id      UUID NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+  file_path    TEXT NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (repo_id, fingerprint, scan_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scanned_changes_scan_id ON scanned_changes(scan_id);
+
+ALTER TABLE scanned_changes ENABLE ROW LEVEL SECURITY;
 
 -- Organization members and the user's active org. Service role only.
 -- move_subscription() lives in docs/migrations/013_org_members.sql.
@@ -383,17 +400,18 @@ BEGIN
 END;
 $$;
 
--- Lifetime scan totals per org for the admin dashboard. Excludes quota_exceeded
--- ledger rows (never analysed), matching VISIBLE_SCAN_FILTER.
+-- Lifetime scan totals per org for the admin dashboard. Excludes rows where nothing was
+-- analysed: quota-blocked pushes and pushes answered from an earlier scan.
 CREATE OR REPLACE FUNCTION get_org_lifetime_scans(p_org_ids UUID[])
 RETURNS TABLE(org_id UUID, total BIGINT)
 LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
   SELECT r.org_id, COUNT(s.id)::BIGINT AS total
     FROM repos r
     LEFT JOIN scans s
       ON s.repo_id = r.id
-     AND (s.failure_reason IS NULL OR s.failure_reason <> 'quota_exceeded')
+     AND (s.failure_reason IS NULL OR s.failure_reason NOT IN ('quota_exceeded', 'already_scanned'))
    WHERE r.org_id = ANY(p_org_ids)
    GROUP BY r.org_id;
 $$;
