@@ -64,6 +64,9 @@ const MAX_DIFF_BYTES = 200_000;
 // What a queued scan carries. Above the scanner's budget, so that budget decides what is dropped.
 const MAX_JOB_DIFF_BYTES = 1_000_000;
 
+// Sweeps run on the strongest model, so they read less than a PR scan can.
+const MAX_SWEEP_BYTES = 100_000;
+
 export {
   SEVERITY_ORDER,
   SEVERITY_EMOJI,
@@ -72,4 +75,5 @@ export {
   MAIN_BRANCHES,
   MAX_DIFF_BYTES,
   MAX_JOB_DIFF_BYTES,
+  MAX_SWEEP_BYTES,
 };

@@ -137,7 +137,9 @@ The dashboard's rescan button does the same thing through `POST /api/rescan`.
 
 ## Security sweeps
 
-A PR scan reads one diff in isolation. A sweep reads your recent history on the default branch: `POST /api/sweep` compares the last six commits and reviews them as one body of work.
+A PR scan reads one diff in isolation. A sweep reads the recent history of one branch: `POST /api/sweep` compares the last 50 commits (fewer when GitHub refuses a comparison that large) and reviews their net changes as one body of work. Pass `branch` to choose which one; it defaults to `main`.
+
+A sweep reads up to 100,000 characters of changes. When there is more, documentation and styles are dropped first, the files left out are saved with the sweep, and findings in them stay open. Ignored paths are only checked for leaked secrets, as in PR scans.
 
 The sweep prompt is adversarial rather than line-by-line. It defines attacker profiles, entry points, trust boundaries, and sensitive assets, then looks for chained attack paths and business logic flaws that span commits, which is exactly what a per-PR scan cannot see. It returns a threat model and named attack chains alongside the findings.
 

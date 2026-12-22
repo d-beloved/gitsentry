@@ -1,4 +1,5 @@
 import { extractScannerInput, type ExtractedDiff } from "./differ";
+import { MAX_SWEEP_BYTES } from "../../../../packages/scanner-contract/constants";
 import { detectSecretsInDiff, mergeSecretFindings } from "./secretsDetector";
 import { verifyFindings } from "./verifier";
 import { withAIDeadline, aiTimeoutMsFor } from "./aiDeadline";
@@ -327,20 +328,14 @@ export async function analyzeCode(
   const rt = runtime();
   const modelName = mode === "security_sweep" ? rt.sweepModel : rt.scanModel;
   const extraBody = mode === "security_sweep" ? rt.sweepExtraBody : rt.scanExtraBody;
-  let input: string;
-  let coverage: ScanCoverage | undefined;
-  let extracted: ExtractedDiff | undefined;
-  if (mode === "diff_scan") {
-    extracted = extractScannerInput(diff, undefined, options.omittedPaths);
-    input = extracted.text;
-    coverage = extracted.coverage;
-    if (coverage.truncated) {
-      console.warn(
-        `[ai] Diff over size budget for ${context.repo} — scanned ${coverage.filesScanned}/${coverage.filesTotal} changed files`,
-      );
-    }
-  } else {
-    input = diff;
+  const budget = mode === "security_sweep" ? MAX_SWEEP_BYTES : undefined;
+  const extracted: ExtractedDiff = extractScannerInput(diff, budget, options.omittedPaths);
+  const input = extracted.text;
+  const coverage: ScanCoverage = extracted.coverage;
+  if (coverage.truncated) {
+    console.warn(
+      `[ai] Diff over size budget for ${context.repo} — scanned ${coverage.filesScanned}/${coverage.filesTotal} changed files`,
+    );
   }
   const { system, prompt } = buildPrompt(input, context, mode, classification);
 
@@ -381,7 +376,7 @@ export async function analyzeCode(
 
     // Hallucination guard: drop findings for files the model was not shown. An
     // empty list means paths are unknown, so fail open.
-    const scannablePaths = extracted?.shownPaths ?? [];
+    const scannablePaths = extracted.shownPaths;
 
     const classifierTestPaths = classification?.test_paths ?? [];
     // The prompt lists every category (cache stability), so exclusions are enforced here.
@@ -421,24 +416,22 @@ export async function analyzeCode(
     }
 
     // Pattern-verified secrets replace overlapping model-inferred ones.
-    if (mode === "diff_scan") {
-      const detected = detectSecretsInDiff(diff).filter(
-        (d) =>
-          !isTestScaffolding(d.filePath) &&
-          !classifierTestPaths.some((p) => d.filePath.toLowerCase().startsWith(p.toLowerCase())),
-      );
-      if (detected.length) {
-        console.log(`[ai] Deterministic secrets detector flagged ${detected.length} line(s)`);
-      }
-      issues = mergeSecretFindings(detected, issues);
+    const detected = detectSecretsInDiff(diff).filter(
+      (d) =>
+        !isTestScaffolding(d.filePath) &&
+        !classifierTestPaths.some((p) => d.filePath.toLowerCase().startsWith(p.toLowerCase())),
+    );
+    if (detected.length) {
+      console.log(`[ai] Deterministic secrets detector flagged ${detected.length} line(s)`);
     }
+    issues = mergeSecretFindings(detected, issues);
 
     return {
       issues,
       summary: parsed.summary || "Analysis complete.",
       scan_mode: mode,
       coverage,
-      ...(extracted?.parsed
+      ...(extracted.parsed
         ? { paths_read: extracted.readPaths, paths_unread: extracted.unreadPaths }
         : {}),
       tokens_in: tokensIn + verifyTokensIn,
@@ -665,7 +658,7 @@ export function buildPrompt(
 ): { system: string; prompt: string } {
   const isSweep = mode === "security_sweep";
   const inputLabel = isSweep
-    ? "CODEBASE, DESIGN NOTES, OR SELECTED CONTEXT TO AUDIT"
+    ? "NET CHANGES OVER RECENT COMMITS TO AUDIT (+ = added line, - = removed line, labelled with its old line number, spaces = unchanged context — format: [+|-| ] L<num>: <code>)"
     : "DIFF WITH CONTEXT (+ = added line, - = line REMOVED by this PR (labelled with its old line number), spaces = unchanged context — format: [+|-| ] L<num>: <code>)";
 
   const repoContextSection = context.repoSecurityContext

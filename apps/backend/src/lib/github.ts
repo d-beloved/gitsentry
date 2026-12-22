@@ -347,6 +347,11 @@ export function formatReviewBody(
   return body;
 }
 
+// GitHub refuses very large comparisons, so a sweep then looks back less far.
+const SWEEP_LOOKBACK = [50, 20, 5];
+
+const isTooLarge = (err: unknown) => [406, 422].includes((err as {status?: number}).status ?? 0);
+
 export async function getSweepDiff(
   repoFullName: string,
   branch: string,
@@ -357,34 +362,33 @@ export async function getSweepDiff(
 
   const {data: commits} = await octokit.request(
     "GET /repos/{owner}/{repo}/commits",
-    {
-      owner,
-      repo,
-      sha: branch,
-      per_page: 6,
-    },
+    {owner, repo, sha: branch, per_page: SWEEP_LOOKBACK[0] + 1},
   );
 
   if (!commits.length) return "";
-
   if (commits.length === 1) {
     return getPushDiff(repoFullName, commits[0].sha, installationId);
   }
 
-  const head = commits[0].sha;
-  const base = commits[Math.min(commits.length - 1, 5)].sha;
-
-  const response = await octokit.request(
-    "GET /repos/{owner}/{repo}/compare/{basehead}",
-    {
-      owner,
-      repo,
-      basehead: `${base}...${head}`,
-      headers: {accept: "application/vnd.github.v3.diff"},
-    },
-  );
-
-  return response.data as unknown as string;
+  const lookbacks = [...new Set(SWEEP_LOOKBACK.map((n) => Math.min(n, commits.length - 1)))];
+  for (const [i, lookback] of lookbacks.entries()) {
+    try {
+      const response = await octokit.request(
+        "GET /repos/{owner}/{repo}/compare/{basehead}",
+        {
+          owner,
+          repo,
+          basehead: `${commits[lookback].sha}...${commits[0].sha}`,
+          headers: {accept: "application/vnd.github.v3.diff"},
+        },
+      );
+      return response.data as unknown as string;
+    } catch (err) {
+      if (!isTooLarge(err) || i === lookbacks.length - 1) throw err;
+      console.warn(`[github] ${lookback}-commit sweep of ${repoFullName} is too large — looking back less far`);
+    }
+  }
+  return "";
 }
 
 export async function postCheckRun(
