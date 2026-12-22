@@ -1,11 +1,12 @@
 import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
-import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
+import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getScanSettings, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
 import { parseDiffStats, fitJobDiff, hasScannableContent } from "../lib/differ";
 import { isDependencyBot, isReleaseAutomationPR } from "../lib/botDetection";
 import { dispatchScan } from "../lib/queue";
 import { deferScan } from "../lib/settle";
 import { isLapsedSubscription } from "../lib/entitlement";
 import { prCoverage } from "../lib/prComment";
+import { matchesSkipLabel, skipRuleFor, withoutIgnored } from "../lib/repoSettings";
 
 // Starter: skip a synchronize re-scan below this many added lines if the last scan was clean.
 const STARTER_CLEAN_RESCAN_THRESHOLD = 25;
@@ -72,13 +73,27 @@ function failCheck(
   })();
 }
 
+const SCAN_ACTIONS = ["opened", "synchronize", "reopened", "ready_for_review"];
+
+/** A new target branch or a removed label can end a skip set in the repo's settings. */
+async function mayEndSkip(action: string, payload: Record<string, unknown>): Promise<boolean> {
+  const newTarget = action === "edited" && !!(payload.changes as {base?: unknown} | undefined)?.base;
+  const label = action === "unlabeled" ? (payload.label as {name?: string} | undefined)?.name : undefined;
+  if (!newTarget && !label) return false;
+
+  const repo = payload.repository as {id: number};
+  const settings = await getScanSettings({githubId: repo.id});
+  if (label) return matchesSkipLabel(settings, label);
+  return settings.skipTargetBranches.length > 0;
+}
+
 export async function handlePR(payload: Record<string, unknown>): Promise<void> {
   const action = payload.action as string;
   const pr = payload.pull_request as Record<string, unknown>;
   const repo = payload.repository as Record<string, unknown>;
   const installation = payload.installation as Record<string, unknown> | undefined;
 
-  if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(action)) return;
+  if (!SCAN_ACTIONS.includes(action) && !(await mayEndSkip(action, payload))) return;
 
   // No check is posted: a draft can't merge, and a neutral one would let it merge before the
   // scan that starts when it is marked ready.
@@ -232,13 +247,30 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
     headSha: prHead.sha as string,
     headRef: prHead.ref as string,
     author: prUser.login as string,
-    isUpdate: action === "synchronize" || action === "ready_for_review",
+    isUpdate: action !== "opened" && action !== "reopened",
   };
+
+  const known = needsOrg ? org : undefined;
+  const skip = skipRuleFor(await getScanSettings({githubId: input.repo.githubId}), {
+    targetBranch: (pr.base as {ref: string}).ref,
+    labels: ((pr.labels as Array<{name: string}> | undefined) ?? []).map((l) => l.name),
+  });
+  if (skip) {
+    console.log(`[PR] Skipping ${input.repo.fullName}#${input.prNumber} — repo settings (${skip})`);
+    // Freed so the same commit can still be scanned if the PR stops matching.
+    await releaseWebhookKey(commitKey);
+    // Issues already found here still hold the check: adding a label must not clear them.
+    const held = await reportStillOpen(input, known).catch((err: Error) => {
+      console.error("[PR] reportStillOpen failed:", err.message);
+      return false;
+    });
+    if (!held) releaseCheck(input.repo.fullName, input.headSha, installationId, skip, known);
+    return;
+  }
 
   // More pushes often follow within seconds; wait for the last one and scan them together.
   if (action === "synchronize" && (await deferScan(input))) return;
 
-  const known = needsOrg ? org : undefined;
   try {
     await startPRScan(input, known);
   } catch (err) {
@@ -280,13 +312,15 @@ async function reportStillOpen(input: PRScanInput, org: Org | undefined): Promis
 
   const repoId = await getRepoIdByFullName(repo.fullName);
   if (!repoId) return false;
-  const [open, unread] = await Promise.all([
+  const [found, unread, settings] = await Promise.all([
     getOpenPRFindings(repoId, prNumber),
     getUnreadPaths(repoId, prNumber),
+    getScanSettings({id: repoId}),
   ]);
+  const open = withoutIgnored(settings, found);
   if (!open.length && !unread.length) return false;
 
-  await postCheckRun(repo.fullName, headSha, [], open, installationId, prCoverage(unread));
+  await postCheckRun(repo.fullName, headSha, [], open, installationId, prCoverage(unread), settings.blockOn);
   return true;
 }
 

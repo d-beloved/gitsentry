@@ -13,7 +13,9 @@ import {
   type SkippedScanReason,
 } from "../github";
 import { resolveSecurityContext } from "../securityContext";
-import { extractScannablePaths, fingerprintChanges } from "../differ";
+import { extractScannablePaths, fingerprintChanges, hasScannableContent, splitIgnored } from "../differ";
+import { isIgnoredPath, withoutIgnored, type RepoScanSettings } from "../repoSettings";
+import { findSecrets } from "../secretsDetector";
 import { isSameIssue } from "../dedupe";
 import { findRepeat } from "../repeatScan";
 import {
@@ -31,6 +33,8 @@ import {
   refundScanSlot,
   markScanStarted,
   getScanRefundState,
+  getScanSettings,
+  markScanCreditRefunded,
   saveDefaultBranch,
   saveInheritedFindings,
   recordScannedChanges,
@@ -39,8 +43,8 @@ import {
 } from "../../db/queries";
 import { notifyIfNeeded, notifyScanFailure } from "../notifier";
 import { prCoverage, trackedElsewhere } from "../prComment";
-import { isLapsedSubscription } from "../entitlement";
-import type { ScanJobData, Finding } from "../../../../../packages/scanner-contract/types";
+import { isLapsedSubscription, releaseClaimedScanSlot } from "../entitlement";
+import type { AIAnalysisResult, ScanJobData, Finding } from "../../../../../packages/scanner-contract/types";
 
 const SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
 
@@ -81,16 +85,20 @@ export const REPEAT_SUMMARY =
 async function answerFromEarlierScans(
   data: ScanJobData & {prNumber: number},
   isPro: boolean,
+  settings: RepoScanSettings,
+  ignoredPaths: string[],
 ): Promise<boolean> {
   const {scanId, repoId, repoFullName, diff, installationId, prNumber, commitSha, incremental} = data;
 
   let priorOpen: Finding[];
   let inherited: Finding[];
   try {
-    priorOpen = await getOpenPRFindings(repoId, prNumber, scanId);
+    priorOpen = withoutIgnored(settings, await getOpenPRFindings(repoId, prNumber, scanId));
+    // This push may remove a secret from an ignored file; only a scan can clear it.
+    if (priorOpen.some((f) => ignoredPaths.includes(f.file_path))) return false;
     const repeat = await findRepeat(repoId, diff, priorOpen);
     if (!repeat) return false;
-    inherited = await saveInheritedFindings(scanId, repoId, repeat.inherited);
+    inherited = await saveInheritedFindings(scanId, repoId, withoutIgnored(settings, repeat.inherited));
   } catch (err) {
     console.error(`[worker] Repeat check failed for ${scanId} — scanning:`, (err as Error).message);
     return false;
@@ -106,7 +114,9 @@ async function answerFromEarlierScans(
 
   const coverage = prCoverage(unread);
   if (commitSha && isPro) {
-    await postCheckRun(repoFullName, commitSha, inherited, priorOpen, installationId, coverage).catch(
+    await postCheckRun(
+      repoFullName, commitSha, inherited, priorOpen, installationId, coverage, settings.blockOn,
+    ).catch(
       (err: Error) => console.error("[worker] check run failed:", err.message),
     );
   }
@@ -130,10 +140,81 @@ async function answerFromEarlierScans(
   return true;
 }
 
+const SECRETS_ONLY_SUMMARY =
+  "Only ignored files changed, so they were checked for leaked secrets and nothing else. No scan was used.";
+
+/**
+ * A push that touches only ignored files and leaks no secret. Recorded as not scanned, never clean.
+ * False means a secret found earlier may have been fixed here, so the result must be worked out.
+ */
+async function answerIgnoredOnly(
+  data: ScanJobData,
+  org: Awaited<ReturnType<typeof getOrgByRepoId>>,
+  settings: RepoScanSettings,
+  ignoredPaths: string[],
+): Promise<boolean> {
+  const {scanId, repoId, repoFullName, installationId, prNumber, commitSha, incremental, omittedPaths} = data;
+  const priorOpen =
+    prNumber != null ? withoutIgnored(settings, await getOpenPRFindings(repoId, prNumber, scanId)) : [];
+  if (priorOpen.some((f) => ignoredPaths.includes(f.file_path))) return false;
+
+  const before = prNumber != null && incremental ? await getUnreadPaths(repoId, prNumber, scanId) : [];
+  const unread = [...new Set([...before, ...(omittedPaths ?? [])])];
+  if (unread.length) await saveUnread(scanId, unread);
+  const recorded = await updateScanStatus(scanId, [], 0, "skipped", {failureReason: "ignored_paths"});
+  if (!recorded) return true;
+  console.log(`[worker] Scan ${scanId} skipped: only ignored files changed`);
+
+  if (prNumber != null && commitSha && hasRequiredCheck(org) && (priorOpen.length || unread.length)) {
+    await postCheckRun(
+      repoFullName, commitSha, [], priorOpen, installationId, prCoverage(unread), settings.blockOn,
+    ).catch((err: Error) => console.error("[worker] check run failed:", err.message));
+  } else {
+    releaseCheck({prNumber, commitSha}, repoFullName, installationId, org, "ignored_paths");
+  }
+  return true;
+}
+
 function saveUnread(scanId: string, paths: string[]): Promise<void> {
   return saveUnreadPaths(scanId, paths).catch((err: Error) =>
     console.error("[worker] saveUnreadPaths failed:", err.message),
   );
+}
+
+async function readWithAI(data: ScanJobData, diff: string): Promise<AIAnalysisResult> {
+  const {scanId, repoId, repoFullName, branch, installationId, context, omittedPaths} = data;
+  const { repoSecurityContext, classification } = await resolveSecurityContext({
+    repoId,
+    repoFullName,
+    branch,
+    installationId,
+    diff,
+    scanId,
+  }).catch((err: Error) => {
+    console.warn("[worker] resolveSecurityContext failed — scanning without it:", err.message);
+    return { repoSecurityContext: "", classification: undefined };
+  });
+
+  if (classification) {
+    console.log(
+      `[worker] Classified ${repoFullName} as ${classification.project_type} (${classification.confidence}) — ${classification.reasoning}`,
+    );
+  }
+
+  const result = await analyzeCode(diff, {
+    ...context,
+    repoSecurityContext,
+  }, { classification, omittedPaths });
+
+  recordAiUsage({
+    surface: "pr_scan",
+    model: result.model_name ?? "",
+    tokensIn: result.tokens_in ?? 0,
+    tokensOut: result.tokens_out ?? 0,
+    scanId,
+    repoId,
+  }).catch((err: Error) => console.error("[worker] recordAiUsage(pr_scan) failed:", err.message));
+  return result;
 }
 
 export async function processScanJob(
@@ -145,7 +226,6 @@ export async function processScanJob(
     scanId,
     repoId,
     repoFullName,
-    diff,
     context,
     installationId,
     prNumber,
@@ -192,8 +272,24 @@ export async function processScanJob(
       return;
     }
 
+    const settings = await getScanSettings({id: repoId});
+    const split = settings.ignoredPaths.length
+      ? splitIgnored(data.diff, (path) => isIgnoredPath(settings, path))
+      : {kept: data.diff, ignored: "", ignoredPaths: [], ignoredWithRemovals: []};
+    const diff = split.kept;
+    const ignoredSecrets = findSecrets(split.ignored);
+    const secretsOnly = split.ignoredPaths.length > 0 && !hasScannableContent(diff);
+
+    if (secretsOnly && quotaAlreadyClaimed && org && !(await getScanRefundState(scanId)).creditRefunded) {
+      await markScanCreditRefunded(scanId);
+      await releaseClaimedScanSlot(org, "worker");
+    }
+    if (secretsOnly && !ignoredSecrets.length) {
+      if (await answerIgnoredOnly(data, org, settings, split.ignoredPaths)) return;
+    }
+
     // Callers that claimed atomically (rescan, issue_comment) set quotaAlreadyClaimed.
-    if (!quotaAlreadyClaimed) {
+    if (!quotaAlreadyClaimed && !secretsOnly) {
       if (!org) {
         // Fail closed: without an org, quota can't be enforced.
         console.log(`[worker] Scan ${scanId} skipped: no org record (installation incomplete)`);
@@ -210,8 +306,14 @@ export async function processScanJob(
       const alreadyClaimed = await scanQuotaAlreadyClaimed(scanId);
       if (!alreadyClaimed) {
         // Before the claim, so a repeat costs nothing and is still answered when the quota is used up.
-        const mayRepeat = prNumber != null && !data.requestedByUser && !data.omittedPaths?.length;
-        if (mayRepeat && (await answerFromEarlierScans({...data, prNumber}, isPro))) return;
+        const mayRepeat =
+          prNumber != null && !data.requestedByUser && !data.omittedPaths?.length && !ignoredSecrets.length;
+        if (
+          mayRepeat &&
+          (await answerFromEarlierScans({...data, diff, prNumber}, isPro, settings, split.ignoredPaths))
+        ) {
+          return;
+        }
 
         const claimed = await tryClaimScan(
           org.id, scanLimit, org.plan ?? "free", org.scan_month ?? null,
@@ -249,51 +351,29 @@ export async function processScanJob(
       }
     }
 
-    const { repoSecurityContext, classification } = await resolveSecurityContext({
-      repoId,
-      repoFullName,
-      branch,
-      installationId,
-      diff,
-      scanId,
-    }).catch((err: Error) => {
-      console.warn("[worker] resolveSecurityContext failed — scanning without it:", err.message);
-      return { repoSecurityContext: "", classification: undefined };
-    });
-
-    if (classification) {
-      console.log(
-        `[worker] Classified ${repoFullName} as ${classification.project_type} (${classification.confidence}) — ${classification.reasoning}`,
-      );
-    }
-
-    const result = await analyzeCode(diff, {
-      ...context,
-      repoSecurityContext,
-    }, { classification, omittedPaths: data.omittedPaths });
+    const result: AIAnalysisResult = secretsOnly
+      ? { summary: SECRETS_ONLY_SUMMARY, issues: [], paths_read: [], paths_unread: data.omittedPaths ?? [] }
+      : await readWithAI(data, diff);
     const { summary, tokens_in, tokens_out, model_name } = result;
-
-    recordAiUsage({
-      surface: "pr_scan",
-      model: model_name ?? "",
-      tokensIn: tokens_in ?? 0,
-      tokensOut: tokens_out ?? 0,
-      scanId,
-      repoId,
-    }).catch((err: Error) => console.error("[worker] recordAiUsage(pr_scan) failed:", err.message));
 
     // A `synchronize` scan reads only the incremental diff, usually a slice of the PR,
     // and a large PR may not be read in full.
-    const examinedPaths = result.paths_read ?? extractScannablePaths(diff);
+    const examinedPaths = [
+      ...(result.paths_read ?? extractScannablePaths(diff)),
+      // Only a secret can be open in an ignored file. Part of the file without it proves nothing.
+      ...(data.incremental ? split.ignoredWithRemovals : split.ignoredPaths),
+    ];
     const unreadNow = result.paths_unread ?? [];
 
     const [previousComment, priorOpen, unreadBefore] = await Promise.all([
       prNumber != null ? getPreviousPRCommentId(repoId, prNumber) : Promise.resolve(null),
       prNumber != null
-        ? getOpenPRFindings(repoId, prNumber, scanId).catch((err: Error) => {
-            console.error("[findings] getOpenPRFindings failed:", err.message);
-            return [] as Finding[];
-          })
+        ? getOpenPRFindings(repoId, prNumber, scanId)
+            .then((open) => withoutIgnored(settings, open))
+            .catch((err: Error) => {
+              console.error("[findings] getOpenPRFindings failed:", err.message);
+              return [] as Finding[];
+            })
         : Promise.resolve([] as Finding[]),
       // One hunk of a file doesn't make up for the rest of it, so only a full diff clears these.
       prNumber != null && data.incremental
@@ -306,7 +386,7 @@ export async function processScanJob(
     // Secrets are still pattern-matched in unread files, whose open findings carry over below:
     // don't list those again.
     const unreadFiles = new Set(unreadNow);
-    const issues = result.issues.filter(
+    const issues = [...result.issues, ...ignoredSecrets].filter(
       (issue) =>
         !unreadFiles.has(issue.file_path) || !priorOpen.some((prior) => isSameIssue(issue, prior)),
     );
@@ -382,7 +462,9 @@ export async function processScanJob(
         .catch((err: Error) =>
           console.error("[worker] lazy branch protection setup failed:", err.message),
         );
-      postCheckRun(repoFullName, commitSha, findings, carried, installationId, coverage).catch((err: Error) =>
+      postCheckRun(
+        repoFullName, commitSha, findings, carried, installationId, coverage, settings.blockOn,
+      ).catch((err: Error) =>
         console.error("[worker] check run failed:", err.message),
       );
     }

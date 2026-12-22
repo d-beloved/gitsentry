@@ -49,6 +49,8 @@ jest.mock("../../../db/queries", () => ({
   markScanStarted: jest.fn().mockResolvedValue(true),
   getScanRefundState: jest.fn().mockResolvedValue({quotaClaimed: false, creditRefunded: false}),
   saveDefaultBranch: jest.fn().mockResolvedValue(undefined),
+  getScanSettings: jest.fn(),
+  markScanCreditRefunded: jest.fn().mockResolvedValue(undefined),
 }));
 
 import { processScanJob } from "../scanWorker";
@@ -72,6 +74,8 @@ import {
   findScannedChanges,
   getFindingsInFiles,
   saveInheritedFindings,
+  getScanSettings,
+  markScanCreditRefunded,
 } from "../../../db/queries";
 import {
   postPRReview,
@@ -82,6 +86,7 @@ import {
   setupBranchProtection,
 } from "../../github";
 import { notifyScanFailure, notifyIfNeeded } from "../../notifier";
+import { DEFAULT_SCAN_SETTINGS } from "../../repoSettings";
 
 const baseJob: ScanJobData = {
   scanId: "scan-1",
@@ -106,6 +111,7 @@ beforeEach(() => {
   (getScanRefundState as jest.Mock).mockResolvedValue({quotaClaimed: false, creditRefunded: false});
   (getPreviousPRCommentId as jest.Mock).mockResolvedValue(null);
   (getOpenPRFindings as jest.Mock).mockResolvedValue([]);
+  (getScanSettings as jest.Mock).mockResolvedValue(DEFAULT_SCAN_SETTINGS);
 });
 
 describe("processScanJob — scan outcomes", () => {
@@ -691,5 +697,103 @@ describe("processScanJob — PRs too large to read in full", () => {
 
     expect(saveFindings).not.toHaveBeenCalled();
     expect((postCheckRun as jest.Mock).mock.calls[0][3]).toEqual([known]);
+  });
+});
+
+describe("processScanJob — ignored paths", () => {
+  const SECRET = "AKIA" + "QWERTYUIOPASDFGH";
+  const file = (path: string, line: string) =>
+    [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1 +1,2 @@", " a", line, ""].join("\n");
+  const CODE = file("src/api.ts", "+const a = 1;");
+  const DOCS = file("docs/setup.md", "+Read this first.");
+  const LEAK = file("docs/setup.md", `+key = ${SECRET}`);
+  const open = (over: object) => ({
+    id: "f1", severity: "high", category: "hardcoded_secret", file_path: "docs/setup.md", line_number: 2,
+    description: "x", ...over,
+  });
+
+  beforeEach(() => {
+    (getScanSettings as jest.Mock).mockResolvedValue({...DEFAULT_SCAN_SETTINGS, ignoredPaths: ["docs"]});
+    (getOrgByRepoId as jest.Mock).mockResolvedValue({id: "org-1", plan: "pro", subscription_status: "active", scan_month: "2026-07"});
+    (tryClaimScan as jest.Mock).mockResolvedValue(true);
+    (saveFindings as jest.Mock).mockImplementation(async (_id: string, issues: object[]) => issues);
+    (analyzeCode as jest.Mock).mockResolvedValue({issues: [], summary: "clean", paths_read: ["src/api.ts"], paths_unread: []});
+  });
+
+  const status = () => (updateScanStatus as jest.Mock).mock.lastCall;
+
+  it("reads only the files that are not ignored", async () => {
+    await processScanJob({...baseJob, diff: CODE + DOCS});
+
+    expect((analyzeCode as jest.Mock).mock.calls[0][0]).toBe(CODE);
+    expect(status()[3]).toBe("complete");
+  });
+
+  it("still reports a secret leaked in an ignored file", async () => {
+    await processScanJob({...baseJob, diff: CODE + LEAK});
+
+    const findings = (postCheckRun as jest.Mock).mock.calls[0][2];
+    expect(findings).toEqual([expect.objectContaining({category: "hardcoded_secret", file_path: "docs/setup.md"})]);
+  });
+
+  it("uses no scan when only ignored files changed, and does not call it clean", async () => {
+    await processScanJob({...baseJob, diff: DOCS});
+
+    expect(analyzeCode).not.toHaveBeenCalled();
+    expect(tryClaimScan).not.toHaveBeenCalled();
+    expect(status().slice(3)).toEqual(["skipped", {failureReason: "ignored_paths"}]);
+    expect(postSkippedCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", 42, "ignored_paths", undefined);
+  });
+
+  it("fails the check for a secret when only ignored files changed, without using a scan", async () => {
+    await processScanJob({...baseJob, diff: LEAK});
+
+    expect(analyzeCode).not.toHaveBeenCalled();
+    expect(tryClaimScan).not.toHaveBeenCalled();
+    expect((postCheckRun as jest.Mock).mock.calls[0][2]).toHaveLength(1);
+    expect(status()[3]).toBe("complete");
+  });
+
+  it("keeps a failing check when an ignored-only push leaves issues open elsewhere", async () => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([open({category: "xss", file_path: "src/api.ts"})]);
+
+    await processScanJob({...baseJob, diff: DOCS});
+
+    expect((postCheckRun as jest.Mock).mock.calls[0][3]).toHaveLength(1);
+    expect(postSkippedCheckRun).not.toHaveBeenCalled();
+  });
+
+  it("clears a secret once the ignored file is read in full without it", async () => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([open({})]);
+
+    await processScanJob({...baseJob, diff: DOCS});
+
+    expect(status()[3]).toBe("complete");
+    expect(status()[4].examinedPaths).toEqual(["docs/setup.md"]);
+    expect((postCheckRun as jest.Mock).mock.calls[0][3]).toEqual([]);
+  });
+
+  it("keeps a secret open when a later push only adds lines to the ignored file", async () => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([open({})]);
+
+    await processScanJob({...baseJob, diff: DOCS, incremental: true});
+
+    expect((postCheckRun as jest.Mock).mock.calls[0][3]).toHaveLength(1);
+    expect(status()[4].examinedPaths).toEqual([]);
+  });
+
+  it("drops earlier non-secret issues in files that are now ignored", async () => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([open({category: "xss"})]);
+
+    await processScanJob({...baseJob, diff: CODE});
+
+    expect((postCheckRun as jest.Mock).mock.calls[0][3]).toEqual([]);
+  });
+
+  it("returns the slot a manual rescan claimed, once", async () => {
+    await processScanJob({...baseJob, diff: DOCS, quotaAlreadyClaimed: true});
+
+    expect(markScanCreditRefunded).toHaveBeenCalledWith("scan-1");
+    expect(refundScanSlot).toHaveBeenCalledTimes(1);
   });
 });

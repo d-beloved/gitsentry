@@ -17,6 +17,8 @@ jest.mock("../../db/queries", () => ({
   saveUnreadPaths: jest.fn().mockResolvedValue(undefined),
   recordScannedChanges: jest.fn().mockResolvedValue(undefined),
   markScanQuotaClaimed: jest.fn(),
+  markScanCreditRefunded: jest.fn(),
+  getScanSettings: jest.fn().mockResolvedValue({blockOn: "any", ignoredPaths: [], skipTargetBranches: [], skipLabels: []}),
 }));
 jest.mock("../github", () => ({
   postPRReview: jest.fn(),
@@ -37,6 +39,8 @@ jest.mock("../securityContext", () => ({resolveSecurityContext: jest.fn()}));
 jest.mock("../differ", () => ({
   extractScannablePaths: jest.fn().mockReturnValue([]),
   fingerprintChanges: jest.fn().mockReturnValue([]),
+  hasScannableContent: jest.fn().mockReturnValue(true),
+  splitIgnored: jest.fn(),
 }));
 
 import type Bull from "bull";

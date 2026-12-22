@@ -1,4 +1,5 @@
 import parseDiff from "parse-diff";
+import { isTestScaffolding } from "../../../../packages/scanner-contract/scanner-rules";
 import type { Finding } from "../../../../packages/scanner-contract/types";
 
 // Deterministic secrets detection layered under the model scan; on overlap the
@@ -249,4 +250,13 @@ export function mergeSecretFindings(detected: DetectedSecret[], aiIssues: Findin
   });
 
   return [...detected.map((d) => d.finding), ...kept];
+}
+
+/** Secrets alone, for files that get no other check. */
+export function findSecrets(diffText: string): Finding[] {
+  if (!diffText) return [];
+  return mergeSecretFindings(
+    detectSecretsInDiff(diffText).filter((d) => !isTestScaffolding(d.filePath)),
+    [],
+  );
 }
