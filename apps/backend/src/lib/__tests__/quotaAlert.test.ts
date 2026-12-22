@@ -5,7 +5,7 @@ import {warnIfQuotaLow} from "../quotaAlert";
 import {quotaAlertText} from "../notifier";
 import {claimQuotaAlert, getQuotaAlertTarget} from "../../db/queries";
 
-const SLACK = "https://hooks.slack.test/x";
+const SLACK = "https://hooks.slack.com/services/x";
 const fetchMock = jest.fn();
 const realFetch = global.fetch;
 const realKey = process.env.RESEND_API_KEY;
@@ -59,6 +59,24 @@ describe("warnIfQuotaLow", () => {
     await warnIfQuotaLow("org-1", 50, "starter");
     expect(getQuotaAlertTarget).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "http://hooks.slack.com/x",
+    "https://hooks.slack.com.example.test/x",
+    "https://hooks.slack.com@127.0.0.1/x",
+    "https://hooks.slack.com:8443/x",
+    "http://127.0.0.1:6379/",
+    "not a url",
+  ])("never posts to %s, and still emails", async (slackWebhook) => {
+    (getQuotaAlertTarget as jest.Mock).mockResolvedValue({slackWebhook, email: "owner@example.test"});
+    await warnIfQuotaLow("org-1", 50, "starter");
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["https://api.resend.com/emails"]);
+  });
+
+  it("doesn't follow redirects from Slack", async () => {
+    await warnIfQuotaLow("org-1", 50, "starter");
+    expect(fetchMock.mock.calls[0][1].redirect).toBe("error");
   });
 
   it("still emails when Slack fails", async () => {

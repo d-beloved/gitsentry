@@ -6,11 +6,18 @@ import {
 } from "../../../../packages/scanner-contract/constants";
 import type { Finding, Severity } from "../../../../packages/scanner-contract/types";
 
-
 const FROM_EMAIL = process.env.FROM_EMAIL;
 const PRODUCT_URL = process.env.PRODUCT_URL;
 // A slow alert endpoint must not hold up the scan that triggered it.
 const NOTIFY_TIMEOUT_MS = 10_000;
+const SLACK_HOSTS = new Set(["hooks.slack.com", "hooks.slack-gov.com"]);
+
+/** Checked again at send time, so a bad stored value can't point the server at another host. */
+function slackUrl(value: string): string {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  if (url?.protocol !== "https:" || !SLACK_HOSTS.has(url.host)) throw new Error("Not a Slack webhook URL");
+  return url.href;
+}
 
 async function postToSlack(
   webhookUrl: string,
@@ -84,8 +91,9 @@ async function postToSlack(
     ],
   });
 
-  const res = await fetch(webhookUrl, {
+  const res = await fetch(slackUrl(webhookUrl), {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({ text: header, blocks }),
@@ -330,8 +338,9 @@ async function postFailureToSlack(
       ],
     },
   ];
-  const res = await fetch(webhookUrl, {
+  const res = await fetch(slackUrl(webhookUrl), {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({ text: `Gitsentry.dev — scan failed in ${p.repoFullName}`, blocks }),
@@ -475,8 +484,9 @@ export async function sendQuotaAlert(
 
 async function postQuotaToSlack(webhookUrl: string, title: string, detail: string, link: string): Promise<void> {
   const text = `*Gitsentry.dev: ${title}*\n${detail}\n<${link}|See usage by repo and pull request>`;
-  const res = await fetch(webhookUrl, {
+  const res = await fetch(slackUrl(webhookUrl), {
     method: "POST",
+    redirect: "error",
     headers: {"Content-Type": "application/json"},
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({
