@@ -63,6 +63,7 @@ export async function getDiff(
 export interface PullRequestState {
   headSha: string;
   baseSha: string;
+  draft?: boolean;
 }
 
 export async function getPullRequest(
@@ -77,7 +78,7 @@ export async function getPullRequest(
     repo,
     pull_number: prNumber,
   });
-  return {headSha: data.head.sha, baseSha: data.base.sha};
+  return {headSha: data.head.sha, baseSha: data.base.sha, draft: !!data.draft};
 }
 
 export async function getIncrementalDiff(
@@ -259,6 +260,30 @@ function formatTrackedElsewhere(tracked: Array<{issue: Finding; where: string}>)
   return out;
 }
 
+function describeCounts(counts: ReturnType<typeof countBySeverity>): string {
+  return (["critical", "high", "medium", "low"] as const)
+    .filter((s) => counts[s] > 0)
+    .map((s) => `${counts[s]} ${s}`)
+    .join(", ");
+}
+
+const MAX_CHECK_ISSUES = 50;
+const MAX_CHECK_DESCRIPTION = 200;
+
+/** One line per issue for the check itself: severity, file and line, then what is wrong. */
+function formatCheckIssues(issues: Finding[]): string {
+  const lines = sortBySeverity(issues).slice(0, MAX_CHECK_ISSUES).map((issue) => {
+    const label = CATEGORY_LABELS[issue.category] || issue.category.replace(/[^\w -]/g, "");
+    const loc = `${issue.file_path}${issue.line_number ? `:${issue.line_number}` : ""}`;
+    const text = issue.description.replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
+    const short = text.length > MAX_CHECK_DESCRIPTION ? `${text.slice(0, MAX_CHECK_DESCRIPTION)}…` : text;
+    return `- ${SEVERITY_EMOJI[issue.severity] || "⚪"} **${issue.severity.toUpperCase()}** ${codeSpan(loc)} — ${label}: ${short}`;
+  });
+  const more = issues.length - lines.length;
+  if (more > 0) lines.push(`- …and ${more} more in the PR comment.`);
+  return lines.join("\n");
+}
+
 /** `carried` are still-open earlier findings this scan didn't re-read; reprinted so an edit never reads as clean. */
 export function formatReviewBody(
   allIssues: Finding[],
@@ -296,12 +321,10 @@ export function formatReviewBody(
   const total = issues.length + carried.length;
   const counts = countBySeverity([...issues, ...carried]);
 
-  const countParts = (["critical", "high", "medium", "low"] as const)
-    .filter((s) => counts[s] > 0)
-    .map((s) => `${counts[s]} ${s}`);
+  const breakdown = describeCounts(counts);
 
   body += `Found **${total} issue${total !== 1 ? "s" : ""}** in this PR`;
-  if (countParts.length) body += ` (${countParts.join(", ")})`;
+  if (breakdown) body += ` (${breakdown})`;
   body += `\n\n---\n\n`;
 
   if (issues.length && carried.length) {
@@ -394,9 +417,10 @@ export async function postCheckRun(
     summary = "Gitsentry.dev scanned this PR and found no security issues.";
   } else {
     conclusion = "failure";
-    title = `${total} security issue${total !== 1 ? "s" : ""} found`;
+    const all = [...findings, ...carried];
+    title = `${total} security issue${total !== 1 ? "s" : ""} found: ${describeCounts(countBySeverity(all))}`;
     summary =
-      "Gitsentry.dev found some security issues. Resolve the issues before merging.\n\n" +
+      `Resolve ${total !== 1 ? "these" : "this"} before merging:\n\n${formatCheckIssues(all)}\n\n` +
       "To dismiss a false positive, visit your [Gitsentry dashboard](" +
       PRODUCT_URL +
       "/dashboard).";
