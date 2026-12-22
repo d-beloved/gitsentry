@@ -33,7 +33,7 @@ export async function getInstallationOctokit(installationId: number) {
 const getOctokit = getInstallationOctokit;
 
 export interface HookDelivery {
-  id: number;
+  id: string;
   guid: string;
   delivered_at: string;
   status_code: number;
@@ -41,16 +41,30 @@ export interface HookDelivery {
   action: string | null;
 }
 
-/** One page of GitHub's log of webhooks sent to this app, newest first. */
-export async function listHookDeliveries(cursor?: string): Promise<{deliveries: HookDelivery[]; next?: string}> {
-  const {data, headers} = await getApp().octokit.request("GET /app/hook/deliveries", {per_page: 100, cursor});
-  const link = headers.link?.split(",").find((l: string) => l.includes('rel="next"'));
-  const next = link?.match(/[?&]cursor=([^&>]+)/)?.[1];
-  return {deliveries: data as HookDelivery[], next: next && decodeURIComponent(next)};
+// Delivery IDs are too long for a JS number and would be rounded, so they are read as text.
+async function fetchWithTextIds(url: string, init?: RequestInit): Promise<globalThis.Response> {
+  const res = await fetch(url, init);
+  const body = (await res.text()).replace(/"id":\s*(\d+)/g, '"id":"$1"');
+  return new Response(body, {status: res.status, statusText: res.statusText, headers: res.headers});
 }
 
-export async function getHookPayload(deliveryId: number): Promise<Record<string, unknown>> {
-  const {data} = await getApp().octokit.request("GET /app/hook/deliveries/{delivery_id}", {delivery_id: deliveryId});
+/** One page of GitHub's log of webhooks sent to this app, newest first. */
+export async function listHookDeliveries(cursor?: string): Promise<{deliveries: HookDelivery[]; next?: string}> {
+  const {data, headers} = await getApp().octokit.request("GET /app/hook/deliveries", {
+    per_page: 100,
+    cursor,
+    request: {fetch: fetchWithTextIds},
+  });
+  const link = headers.link?.split(",").find((l: string) => l.includes('rel="next"'));
+  const next = link?.match(/[?&]cursor=([^&>]+)/)?.[1];
+  return {deliveries: data as unknown as HookDelivery[], next: next && decodeURIComponent(next)};
+}
+
+export async function getHookPayload(deliveryId: string): Promise<Record<string, unknown>> {
+  const {data} = await getApp().octokit.request("GET /app/hook/deliveries/{delivery_id}", {
+    // Typed as a number, but it only fills in the URL.
+    delivery_id: deliveryId as unknown as number,
+  });
   return (data.request.payload ?? {}) as Record<string, unknown>;
 }
 

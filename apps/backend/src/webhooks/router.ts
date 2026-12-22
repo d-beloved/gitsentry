@@ -56,17 +56,17 @@ export async function processDelivery(
   event: string,
   delivery: string | undefined,
   payload: Record<string, unknown> | (() => Promise<Record<string, unknown> | null>),
-): Promise<boolean> {
+): Promise<"handled" | "skipped" | "failed"> {
   // GitHub retries and manual redeliveries reuse the delivery ID.
   const claimKey = delivery ? `delivery:${delivery}` : null;
   if (claimKey && !(await claimWebhookKey(claimKey))) {
     console.log(`[webhook] Skipping repeated delivery ${delivery}`);
-    return false;
+    return "skipped";
   }
 
   try {
     const body = typeof payload === "function" ? await payload() : payload;
-    if (!body) return false;
+    if (!body) return "skipped";
     if (event === "pull_request") await handlePR(body);
     if (event === "check_run") await handleCheckRun(body);
     if (event === "installation") await handleInstallation(body);
@@ -74,12 +74,12 @@ export async function processDelivery(
     if (event === "repository") await handleRepository(body);
     if (event === "github_app_authorization") await handleGithubAppAuthorization(body);
     if (event === "issue_comment") await handleIssueComment(body);
-    return true;
+    return "handled";
   } catch (err) {
     console.error(`[webhook] error processing event=${event} delivery=${delivery}:`, err);
     // Freed so a manual redelivery from GitHub can retry it.
     if (claimKey) await releaseWebhookKey(claimKey);
-    return false;
+    return "failed";
   }
 }
 
