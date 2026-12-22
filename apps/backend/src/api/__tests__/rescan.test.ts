@@ -3,6 +3,9 @@ jest.mock("../../lib/github", () => ({
   getDiff: jest.fn(),
   getInstallationOctokit: jest.fn(async () => ({request})),
 }));
+jest.mock("../../lib/quotaAlert", () => ({
+  warnIfQuotaLow: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../db/queries", () => ({
   saveScan: jest.fn(),
   getOrgByRepoId: jest.fn(),
@@ -20,6 +23,7 @@ import express from "express";
 import type { AddressInfo } from "net";
 import type { Server } from "http";
 import rescanRouter from "../rescan";
+import { warnIfQuotaLow } from "../../lib/quotaAlert";
 import { getDiff } from "../../lib/github";
 import {
   saveScan,
@@ -80,6 +84,7 @@ describe("POST /api/rescan", () => {
   it("dispatches a scan without refunding the slot", async () => {
     const res = await rescan();
 
+    expect(warnIfQuotaLow).toHaveBeenCalledTimes(1);
     expect(res.status).toBe(200);
     expect(dispatchScan).toHaveBeenCalled();
     expect(refundScanSlot).not.toHaveBeenCalled();

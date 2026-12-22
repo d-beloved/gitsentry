@@ -1,3 +1,4 @@
+import {warnIfQuotaLow} from "../quotaAlert";
 import type Bull from "bull";
 import { analyzeCode, AITimeoutError } from "../ai";
 import {
@@ -348,6 +349,7 @@ export async function processScanJob(
           return;
         }
         await markScanQuotaClaimed(scanId);
+        void warnIfQuotaLow(org.id, scanLimit, org.plan ?? "free");
       }
     }
 

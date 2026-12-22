@@ -6,11 +6,18 @@ import {
 } from "../../../../packages/scanner-contract/constants";
 import type { Finding, Severity } from "../../../../packages/scanner-contract/types";
 
-
 const FROM_EMAIL = process.env.FROM_EMAIL;
 const PRODUCT_URL = process.env.PRODUCT_URL;
 // A slow alert endpoint must not hold up the scan that triggered it.
 const NOTIFY_TIMEOUT_MS = 10_000;
+const SLACK_HOSTS = new Set(["hooks.slack.com", "hooks.slack-gov.com"]);
+
+/** Checked again at send time, so a bad stored value can't point the server at another host. */
+function slackUrl(value: string): string {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  if (url?.protocol !== "https:" || !SLACK_HOSTS.has(url.host)) throw new Error("Not a Slack webhook URL");
+  return url.href;
+}
 
 async function postToSlack(
   webhookUrl: string,
@@ -84,8 +91,9 @@ async function postToSlack(
     ],
   });
 
-  const res = await fetch(webhookUrl, {
+  const res = await fetch(slackUrl(webhookUrl), {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({ text: header, blocks }),
@@ -330,8 +338,9 @@ async function postFailureToSlack(
       ],
     },
   ];
-  const res = await fetch(webhookUrl, {
+  const res = await fetch(slackUrl(webhookUrl), {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify({ text: `Gitsentry.dev — scan failed in ${p.repoFullName}`, blocks }),
@@ -424,4 +433,105 @@ export async function notifyScanFailure(
     );
   }
   if (promises.length) await Promise.all(promises);
+}
+
+export interface QuotaAlert {
+  level: number;
+  used: number;
+  limit: number;
+  plan: string;
+}
+
+export function quotaAlertText({level, used, limit, plan}: QuotaAlert): {title: string; detail: string} {
+  const left = Math.max(0, limit - used);
+  const upgrade = plan === "pro" ? "" : " A higher plan includes more.";
+  if (level >= 100) {
+    return {
+      title: `All ${limit} scans for this period are used`,
+      detail: `New pushes won't be scanned until your plan's period resets.${upgrade}`,
+    };
+  }
+  return {
+    title: `${used} of ${limit} scans used`,
+    detail: `You've passed ${level}% of this period's scans, with ${left} left.${upgrade}`,
+  };
+}
+
+export async function sendQuotaAlert(
+  target: {slackWebhook: string | null; email: string | null},
+  alert: QuotaAlert,
+): Promise<void> {
+  const {title, detail} = quotaAlertText(alert);
+  const link = `${PRODUCT_URL}/dashboard/billing`;
+  const sends: Promise<void>[] = [];
+
+  if (target.slackWebhook) {
+    sends.push(
+      postQuotaToSlack(target.slackWebhook, title, detail, link).catch((err: Error) =>
+        console.error("[notifier] quota Slack failed:", err.message),
+      ),
+    );
+  }
+  if (target.email) {
+    sends.push(
+      sendQuotaEmail(target.email, title, detail, link).catch((err: Error) =>
+        console.error("[notifier] quota email failed:", err.message),
+      ),
+    );
+  }
+  await Promise.all(sends);
+}
+
+async function postQuotaToSlack(webhookUrl: string, title: string, detail: string, link: string): Promise<void> {
+  const text = `*Gitsentry.dev: ${title}*\n${detail}\n<${link}|See usage by repo and pull request>`;
+  const res = await fetch(slackUrl(webhookUrl), {
+    method: "POST",
+    redirect: "error",
+    headers: {"Content-Type": "application/json"},
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
+    body: JSON.stringify({
+      text: `Gitsentry.dev: ${title}`,
+      blocks: [{type: "section", text: {type: "mrkdwn", text}}],
+    }),
+  });
+  if (!res.ok) throw new Error(`Slack webhook returned HTTP ${res.status}`);
+}
+
+async function sendQuotaEmail(to: string, title: string, detail: string, link: string): Promise<void> {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    console.warn("[notifier] RESEND_API_KEY not set — skipping quota email");
+    return;
+  }
+  const html = `
+<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:0;background:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">
+  <div style="max-width:680px;margin:40px auto;background:#0d0d0d;border:1px solid #1f1f1f;border-radius:12px;overflow:hidden">
+    <div style="padding:24px 28px;border-bottom:1px solid #1f1f1f">
+      <p style="margin:0;color:#888;font-size:13px">Gitsentry.dev</p>
+      <h2 style="margin:8px 0 0;color:#fff;font-size:18px">${title}</h2>
+    </div>
+    <div style="padding:20px 28px;color:#ccc;font-size:14px;line-height:1.6">
+      <p style="margin:0">${detail}</p>
+    </div>
+    <div style="padding:20px 28px;border-top:1px solid #1f1f1f">
+      <a href="${link}"
+         style="display:inline-block;background:#fff;color:#000;padding:10px 24px;border-radius:6px;text-decoration:none;font-weight:600;font-size:14px">
+        See usage by repo and pull request
+      </a>
+    </div>
+  </div>
+</body>
+</html>`;
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json"},
+    body: JSON.stringify({from: FROM_EMAIL, to: [to], subject: `Gitsentry.dev: ${title}`, html}),
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Resend API returned ${res.status}: ${body}`);
+  }
 }
