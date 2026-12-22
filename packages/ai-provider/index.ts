@@ -12,6 +12,7 @@ import {
 } from "./env";
 
 export type { AIProvider, GenerateRequest, GenerateResponse, JsonSchema } from "./types";
+export { BilledError, tokensSpent } from "./types";
 export type { StructuredMode } from "./openaiCompat";
 export { GeminiProvider } from "./gemini";
 export { OpenAICompatProvider } from "./openaiCompat";

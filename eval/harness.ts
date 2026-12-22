@@ -3,6 +3,7 @@
 import { existsSync, readdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { analyzeCode } from "../apps/backend/src/lib/ai";
+import { tokensSpent } from "../packages/ai-provider";
 
 export interface Expectation {
   file: string;
@@ -149,8 +150,7 @@ export async function runCase(fixture: Fixture): Promise<EvalCaseResult> {
       error: (err as Error).message,
       findings: [],
       misses: fixture.expect.map(missLabel),
-      tokensIn: 0,
-      tokensOut: 0,
+      ...tokensSpent(err),
       cachedTokens: 0,
     };
   }

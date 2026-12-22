@@ -1,4 +1,5 @@
 import type { Finding } from "../../../../packages/scanner-contract/types";
+import { BilledError, tokensSpent } from "../../../../packages/ai-provider/types";
 import type { AIProvider, JsonSchema } from "../../../../packages/ai-provider";
 import { withAIDeadline } from "./aiDeadline";
 
@@ -121,6 +122,7 @@ export async function verifyFindings(
   const unchanged: VerifyResult = { issues, dropped: 0, tokensIn: 0, tokensOut: 0, model: modelName };
   if (!issues.length) return unchanged;
 
+  let spent = { tokensIn: 0, tokensOut: 0 };
   try {
     const result = await withAIDeadline("verifier", timeoutMs, (opts) =>
       provider.generate({
@@ -136,6 +138,7 @@ export async function verifyFindings(
     );
 
     const { tokensIn, tokensOut, text } = result;
+    spent = { tokensIn, tokensOut };
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text) as {
       verdicts?: { index?: number; verdict?: string; reason?: string }[];
@@ -170,6 +173,7 @@ export async function verifyFindings(
     return { issues: verified, dropped, tokensIn, tokensOut, model: modelName };
   } catch (err) {
     console.warn("[verifier] verification failed — keeping all findings:", (err as Error).message);
-    return unchanged;
+    if (err instanceof BilledError) spent = tokensSpent(err);
+    return { ...unchanged, ...spent };
   }
 }

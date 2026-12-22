@@ -3,6 +3,8 @@ import { detectSecretsInDiff, mergeSecretFindings } from "./secretsDetector";
 import { verifyFindings } from "./verifier";
 import { withAIDeadline, aiTimeoutMsFor } from "./aiDeadline";
 import {
+  BilledError,
+  tokensSpent,
   getProvider,
   extraBodyFor,
   assertVendorConfig,
@@ -253,9 +255,9 @@ const ANALYSIS_RESPONSE_SCHEMA: JsonSchema = {
 };
 
 /** An unparseable response is a scan FAILURE (retryable), never "no issues found". */
-export class AIResponseParseError extends Error {
-  constructor(message: string) {
-    super(message);
+export class AIResponseParseError extends BilledError {
+  constructor(message: string, tokensIn: number, tokensOut: number, model: string) {
+    super(message, tokensIn, tokensOut, model);
     this.name = "AIResponseParseError";
   }
 }
@@ -286,6 +288,7 @@ export async function classifyProject(
     return { classification: fallback, tokensIn: 0, tokensOut: 0, model: rt.discoveryModel };
   }
 
+  let spent = { tokensIn: 0, tokensOut: 0 };
   try {
     const prompt = buildClassifierPrompt(repoFullName, filePaths, manifestContent);
     const result = await withAIDeadline("classifier", rt.discoveryTimeoutMs, (opts) =>
@@ -297,15 +300,16 @@ export async function classifyProject(
         extraBody: rt.discoveryExtraBody,
       }),
     );
+    spent = { tokensIn: result.tokensIn, tokensOut: result.tokensOut };
     return {
       classification: parseClassificationResponse(result.text),
-      tokensIn: result.tokensIn,
-      tokensOut: result.tokensOut,
+      ...spent,
       model: rt.discoveryModel,
     };
   } catch (err) {
     console.warn("[ai] classifyProject failed:", (err as Error).message);
-    return { classification: fallback, tokensIn: 0, tokensOut: 0, model: rt.discoveryModel };
+    if (err instanceof BilledError) spent = tokensSpent(err);
+    return { classification: fallback, ...spent, model: rt.discoveryModel };
   }
 }
 
@@ -363,6 +367,7 @@ export async function analyzeCode(
     console.error("[ai] Response parse error:", e);
     throw new AIResponseParseError(
       `Could not parse ${modelName} response as JSON (${(e as Error).message})`,
+      tokensIn, tokensOut, modelName,
     );
   }
 
@@ -532,8 +537,14 @@ Return ONLY valid JSON (no markdown):
 }`
     : null;
 
+  const spent = { tokensIn: 0, tokensOut: 0 };
+  const add = (t: { tokensIn: number; tokensOut: number }) => {
+    spent.tokensIn += t.tokensIn;
+    spent.tokensOut += t.tokensOut;
+  };
   try {
-    const [authResult, customResult] = await Promise.all([
+    // Settled, not all: if one call fails, the other's tokens were still billed.
+    const [auth, custom] = await Promise.allSettled([
       withAIDeadline("discovery", rt.discoveryTimeoutMs, (opts) =>
         rt.provider.generate({
           model: rt.discoveryModel,
@@ -555,13 +566,18 @@ Return ONLY valid JSON (no markdown):
           )
         : Promise.resolve(null),
     ]);
-
-    const tokensIn = authResult.tokensIn + (customResult?.tokensIn ?? 0);
-    const tokensOut = authResult.tokensOut + (customResult?.tokensOut ?? 0);
+    for (const r of [auth, custom]) {
+      if (r.status === "rejected") add(tokensSpent(r.reason));
+      else if (r.value) add(r.value);
+    }
+    if (auth.status === "rejected") throw auth.reason;
+    if (custom.status === "rejected") throw custom.reason;
+    const authResult = auth.value;
+    const customResult = custom.value;
 
     const authText = authResult.text;
     const authMatch = authText.match(/\{[\s\S]*\}/);
-    if (!authMatch && !customResult) return { context: "", tokensIn, tokensOut, model: rt.discoveryModel };
+    if (!authMatch && !customResult) return { context: "", ...spent, model: rt.discoveryModel };
 
     const lines: string[] = [];
 
@@ -606,10 +622,10 @@ Return ONLY valid JSON (no markdown):
       }
     }
 
-    return { context: lines.join("\n"), tokensIn, tokensOut, model: rt.discoveryModel };
+    return { context: lines.join("\n"), ...spent, model: rt.discoveryModel };
   } catch (err) {
     console.warn("[ai] discoverSecurityContext failed:", (err as Error).message);
-    return empty;
+    return { ...empty, ...spent };
   }
 }
 

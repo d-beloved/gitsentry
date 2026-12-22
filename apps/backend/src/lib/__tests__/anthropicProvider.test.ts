@@ -17,6 +17,7 @@ jest.mock("@anthropic-ai/sdk", () => ({
 }));
 
 import { AnthropicProvider } from "../../../../../packages/ai-provider/anthropic";
+import { tokensSpent } from "../../../../../packages/ai-provider/types";
 
 function message(overrides: Record<string, unknown> = {}) {
   return {
@@ -100,5 +101,13 @@ describe("AnthropicProvider — response", () => {
     await expect(new AnthropicProvider({ apiKey: "k" }).generate({ model: "m", prompt: "p" })).rejects.toThrow(
       /max_tokens/,
     );
+  });
+
+  it("reports the tokens a cut-off answer was billed for", async () => {
+    nextMessage = message({ stop_reason: "max_tokens" });
+    const err = await new AnthropicProvider({ apiKey: "k" }).generate({ model: "m", prompt: "p" }).catch((e) => e);
+    const spent = tokensSpent(err);
+    expect(spent.tokensIn).toBeGreaterThan(0);
+    expect(spent.tokensOut).toBeGreaterThan(0);
   });
 });

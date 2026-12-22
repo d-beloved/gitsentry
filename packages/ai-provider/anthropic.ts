@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { AIProvider, GenerateRequest, GenerateResponse } from "./types";
+import { BilledError, type AIProvider, type GenerateRequest, type GenerateResponse } from "./types";
 import { toStrictSchema } from "./schema";
 
 // Native Messages API: the OpenAI-compatible shim drops strict structured output and cache breakpoints.
@@ -61,17 +61,27 @@ export class AnthropicProvider implements AIProvider {
       })
       .finalMessage();
 
+    const usage = message.usage;
+    const cacheRead = usage.cache_read_input_tokens ?? 0;
+    const cacheWrite = usage.cache_creation_input_tokens ?? 0;
+    // Summed so tokensIn is the whole prompt, as with other providers.
+    const tokensIn = usage.input_tokens + cacheRead + cacheWrite;
+    const tokensOut = usage.output_tokens;
+    const model = message.model || req.model;
+
     // A refusal or truncation must throw: an empty answer would read as a clean scan.
     if (message.stop_reason === "refusal") {
       const d = message.stop_details;
-      throw new Error(
+      throw new BilledError(
         `[ai] anthropic declined the request (${d?.category ?? "uncategorised"})` +
           (d?.explanation ? `: ${d.explanation}` : ""),
+        tokensIn, tokensOut, model,
       );
     }
     if (message.stop_reason === "max_tokens") {
-      throw new Error(
+      throw new BilledError(
         `[ai] anthropic hit max_tokens (${params.max_tokens}) before finishing — raise max_tokens or lower effort for this role`,
+        tokensIn, tokensOut, model,
       );
     }
 
@@ -80,17 +90,13 @@ export class AnthropicProvider implements AIProvider {
       .map((block) => block.text)
       .join("");
 
-    const usage = message.usage;
-    const cacheRead = usage.cache_read_input_tokens ?? 0;
-    const cacheWrite = usage.cache_creation_input_tokens ?? 0;
     return {
       text,
-      // Summed so tokensIn is the whole prompt, as with other providers.
-      tokensIn: usage.input_tokens + cacheRead + cacheWrite,
-      tokensOut: usage.output_tokens,
+      tokensIn,
+      tokensOut,
       cachedTokens: cacheRead,
       cacheWriteTokens: cacheWrite,
-      model: message.model || req.model,
+      model,
     };
   }
 }

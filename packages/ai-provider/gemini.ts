@@ -30,11 +30,14 @@ export class GeminiProvider implements AIProvider {
       ...(req.timeoutMs ? { timeout: req.timeoutMs } : {}),
     });
 
-    const usage = result.response.usageMetadata;
+    // Thinking tokens are billed as output but counted apart, and the SDK's type omits them.
+    const usage = result.response.usageMetadata as
+      | (NonNullable<typeof result.response.usageMetadata> & { thoughtsTokenCount?: number })
+      | undefined;
     return {
       text: result.response.text(),
       tokensIn: usage?.promptTokenCount ?? 0,
-      tokensOut: usage?.candidatesTokenCount ?? 0,
+      tokensOut: (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0),
       cachedTokens: usage?.cachedContentTokenCount ?? 0,
       model: req.model,
     };

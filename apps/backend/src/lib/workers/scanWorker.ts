@@ -23,6 +23,7 @@ import {
   getOpenPRFindings,
   updateScanCommentId,
   recordAiUsage,
+  recordFailedAiUsage,
   scanQuotaAlreadyClaimed,
   markScanQuotaClaimed,
   refundScanSlot,
@@ -303,6 +304,7 @@ export async function processScanJob(
   } catch (err) {
     const errorMessage = err instanceof Error ? (err.stack ?? err.message) : String(err);
     console.error(`[worker] Scan ${scanId} failed:`, errorMessage);
+    recordFailedAiUsage(err, {surface: "pr_scan", scanId, repoId});
 
     // A pipeline failure must never cost the customer a scan.
     const org = await getOrgByRepoId(repoId).catch(() => null);
