@@ -233,7 +233,7 @@ Everything else is optional and documented inline in [`apps/backend/.env.example
 - **Reasoning and host knobs**: `AI_EXTRA_BODY` plus the per-role `AI_SCAN_EXTRA_BODY`, `AI_SWEEP_EXTRA_BODY`, `AI_DISCOVERY_EXTRA_BODY`, `AI_VERIFY_EXTRA_BODY`. Thinking is the biggest single lever on scan duration, and each role needs a different amount of it.
 - **Verification**: `AI_VERIFIER_MODEL`, `VERIFY_FINDINGS`
 - **Timeouts**: `AI_SCAN_TIMEOUT_MS`, `AI_DISCOVERY_TIMEOUT_MS`, `AI_VERIFY_TIMEOUT_MS`
-- **Queue and reaper**: `REDIS_URL`, `SCAN_WORKER_CONCURRENCY`, `SCAN_REAPER`, `SCAN_QUEUE_TIMEOUT_MINUTES`, `SCAN_STRAND_TIMEOUT_MINUTES`
+- **Queue and reaper**: `REDIS_URL`, `WEBHOOK_RECOVERY`, `SCAN_WORKER_CONCURRENCY`, `SCAN_REAPER`, `SCAN_QUEUE_TIMEOUT_MINUTES`, `SCAN_STRAND_TIMEOUT_MINUTES`
 - **Alerts**: `RESEND_API_KEY`, `FROM_EMAIL`, `PRODUCT_URL`
 - **Discovery cache**: `DISCOVERY_CACHE_TTL_DAYS`
 

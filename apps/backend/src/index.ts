@@ -2,6 +2,7 @@ import express, {Request, Response} from "express";
 import cors from "cors";
 import rateLimit from "express-rate-limit";
 import webhookRouter from "./webhooks/router";
+import {startDeliveryRecovery} from "./webhooks/missedDeliveries";
 import sweepRouter from "./api/sweep";
 import rescanRouter from "./api/rescan";
 import evalRouter from "./api/eval";
@@ -77,6 +78,7 @@ app.listen(PORT, () => {
   startClaimPurge();
   startRepoPurge();
   startAiSettingsSync();
+  startDeliveryRecovery();
 });
 
 export default app;
