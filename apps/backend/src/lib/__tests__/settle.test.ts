@@ -60,6 +60,13 @@ it("scans only the PR's latest commit, once", async () => {
   expect(releaseWebhookKey).toHaveBeenCalledTimes(1);
 });
 
+it("frees the commit when the PR went back to draft, so marking it ready scans it", async () => {
+  (getPullRequest as jest.Mock).mockResolvedValue({headSha: "new", baseSha: "b", draft: true});
+  await settlePush(input);
+  expect(startPRScan).not.toHaveBeenCalled();
+  expect(releaseWebhookKey).toHaveBeenCalledWith("pr-commit:5:new");
+});
+
 it("reads the window from the environment", () => {
   expect([undefined, "", "abc", "-5", "0", "30"].map((v) => settleSeconds(v ?? ""))).toEqual([120, 120, 120, 120, 0, 30]);
 });

@@ -53,3 +53,23 @@ it("compares branches when GitHub refuses the PR diff as too large", async () =>
   await expect(getDiff("acme/app", 7, 1)).resolves.toBe("diff --git");
   expect(mockRequest.mock.calls[2][1].basehead).toBe("b...h");
 });
+
+describe("postCheckRun with issues", () => {
+  it("names each issue's severity, file and line, worst first", async () => {
+    const low = {...finding, severity: "low", file_path: "b.ts", line_number: null, description: "one\ntwo <img>"} as Finding;
+    await postCheckRun("acme/app", "sha", [low], [{...finding, line_number: 42}], 1);
+    const {title, summary} = posted().output;
+    expect(title).toBe("2 security issues found: 1 high, 1 low");
+    expect(summary).toContain("**HIGH** `a.ts:42`");
+    expect(summary).toContain("**LOW** `b.ts` ");
+    expect(summary).toContain("one two img");
+    expect(summary.indexOf("HIGH")).toBeLessThan(summary.indexOf("LOW"));
+  });
+
+  it("caps a long list so GitHub accepts the check", async () => {
+    const many = Array.from({length: 400}, () => ({...finding, description: "x".repeat(5000)}));
+    await postCheckRun("acme/app", "sha", many, [], 1);
+    expect(posted().output.summary).toContain("350 more in the PR comment");
+    expect(posted().output.summary.length).toBeLessThan(65_535);
+  });
+});

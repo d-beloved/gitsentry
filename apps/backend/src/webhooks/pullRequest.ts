@@ -1,10 +1,11 @@
-import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postSkippedCheckRun, postIncompleteCheckRun, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
-import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
+import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
+import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
 import { parseDiffStats, fitJobDiff, hasScannableContent } from "../lib/differ";
 import { isDependencyBot, isReleaseAutomationPR } from "../lib/botDetection";
 import { dispatchScan } from "../lib/queue";
 import { deferScan } from "../lib/settle";
 import { isLapsedSubscription } from "../lib/entitlement";
+import { prCoverage } from "../lib/prComment";
 
 // Starter: skip a synchronize re-scan below this many added lines if the last scan was clean.
 const STARTER_CLEAN_RESCAN_THRESHOLD = 25;
@@ -45,7 +46,7 @@ export interface PRScanInput {
   headSha: string;
   headRef: string;
   author: string;
-  /** A push to an open PR, scanned from the last commit that has a result. */
+  /** The PR may already have a result, so scan from the last commit that has one. */
   isUpdate: boolean;
 }
 
@@ -77,7 +78,14 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
   const repo = payload.repository as Record<string, unknown>;
   const installation = payload.installation as Record<string, unknown> | undefined;
 
-  if (!["opened", "synchronize", "reopened"].includes(action)) return;
+  if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(action)) return;
+
+  // No check is posted: a draft can't merge, and a neutral one would let it merge before the
+  // scan that starts when it is marked ready.
+  if (pr.draft) {
+    console.log(`[PR] Skipping draft ${repo.full_name}#${pr.number} until it is ready for review`);
+    return;
+  }
 
   const installationId = installation?.id as number | undefined;
   if (!installationId) {
@@ -224,11 +232,11 @@ export async function handlePR(payload: Record<string, unknown>): Promise<void> 
     headSha: prHead.sha as string,
     headRef: prHead.ref as string,
     author: prUser.login as string,
-    isUpdate: action === "synchronize",
+    isUpdate: action === "synchronize" || action === "ready_for_review",
   };
 
   // More pushes often follow within seconds; wait for the last one and scan them together.
-  if (input.isUpdate && (await deferScan(input))) return;
+  if (action === "synchronize" && (await deferScan(input))) return;
 
   const known = needsOrg ? org : undefined;
   try {
@@ -262,6 +270,24 @@ async function getPRChanges(
     }
   }
   return {diff: await getDiff(repo.fullName, prNumber, installationId), incremental: false};
+}
+
+/** A push with nothing to scan must not clear issues, or unread files, left from earlier ones. */
+async function reportStillOpen(input: PRScanInput, org: Org | undefined): Promise<boolean> {
+  const {repo, prNumber, headSha, installationId} = input;
+  const resolved = org === undefined ? await getOrgByInstallationId(installationId) : org;
+  if (!hasRequiredCheck(resolved) || isLapsedSubscription(resolved)) return false;
+
+  const repoId = await getRepoIdByFullName(repo.fullName);
+  if (!repoId) return false;
+  const [open, unread] = await Promise.all([
+    getOpenPRFindings(repoId, prNumber),
+    getUnreadPaths(repoId, prNumber),
+  ]);
+  if (!open.length && !unread.length) return false;
+
+  await postCheckRun(repo.fullName, headSha, [], open, installationId, prCoverage(unread));
+  return true;
 }
 
 /** `org` undefined = not fetched yet. */
@@ -303,6 +329,7 @@ export async function startPRScan(input: PRScanInput, org?: Org): Promise<void> 
     console.log(
       `[PR] Skipping ${repo.fullName}#${prNumber} — no scannable code (empty or dependency/generated-only diff)`,
     );
+    if (await reportStillOpen(input, org)) return;
     releaseCheck(repo.fullName, headSha, installationId, "no_scannable_changes", org);
     return;
   }

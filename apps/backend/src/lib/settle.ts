@@ -19,10 +19,15 @@ export function settleSeconds(raw = process.env.PR_SETTLE_SECONDS): number {
 export async function settlePush(input: PRScanInput): Promise<void> {
   const {repo, prNumber, headSha, installationId} = input;
   const {commitKeyFor, startPRScan} = await import("../webhooks/pullRequest");
-  const {headSha: latest} = await getPullRequest(repo.fullName, prNumber, installationId);
+  const {headSha: latest, draft} = await getPullRequest(repo.fullName, prNumber, installationId);
   if (latest !== headSha) {
     console.log(`[settle] ${repo.fullName}#${prNumber} ${headSha} superseded by ${latest}`);
     // Never scanned, so a force-push back to this commit must not look like a duplicate.
+    await releaseWebhookKey(commitKeyFor(repo.githubId, headSha));
+    return;
+  }
+  if (draft) {
+    console.log(`[settle] ${repo.fullName}#${prNumber} went back to draft`);
     await releaseWebhookKey(commitKeyFor(repo.githubId, headSha));
     return;
   }

@@ -22,6 +22,8 @@ PR opened / updated
   → PR comment (plus a check run on Pro)
 ```
 
+Draft PRs are scanned once, when they are marked ready for review.
+
 One comment per PR. Push again and Gitsentry edits that comment in place instead of stacking a new one under it.
 
 The scan reads added lines, removed lines, and the surrounding unchanged context. A PR that deletes an auth check, an ownership guard, a sanitiser, or a rate limit gets flagged under the category of the control it removed, not just PRs that add something dangerous.

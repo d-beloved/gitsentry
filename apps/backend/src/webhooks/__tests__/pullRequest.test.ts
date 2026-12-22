@@ -5,6 +5,7 @@ jest.mock("../../lib/github", () => ({
   postBotPRSkipComment: jest.fn().mockResolvedValue(undefined),
   postSyncSkipComment: jest.fn().mockResolvedValue(undefined),
   postSubscriptionPausedComment: jest.fn().mockResolvedValue(1),
+  postCheckRun: jest.fn().mockResolvedValue(undefined),
   postSkippedCheckRun: jest.fn().mockResolvedValue(undefined),
   postIncompleteCheckRun: jest.fn().mockResolvedValue(undefined),
   hasRequiredCheck: jest.requireActual("../../lib/github").hasRequiredCheck,
@@ -15,6 +16,8 @@ jest.mock("../../db/queries", () => ({
   getOrgByInstallationId: jest.fn(),
   scanExistsForCommit: jest.fn().mockResolvedValue(false),
   getLastPRScanResult: jest.fn().mockResolvedValue(null),
+  getOpenPRFindings: jest.fn().mockResolvedValue([]),
+  getUnreadPaths: jest.fn().mockResolvedValue([]),
   getPreviousPRCommentId: jest.fn().mockResolvedValue(null),
   updateScanCommentId: jest.fn().mockResolvedValue(undefined),
   getRepoIdByFullName: jest.fn().mockResolvedValue("repo-1"),
@@ -27,8 +30,8 @@ jest.mock("../../lib/queue", () => ({
 jest.mock("../../lib/settle", () => ({deferScan: jest.fn().mockResolvedValue(false)}));
 
 import { handlePR } from "../pullRequest";
-import { getDiff, getIncrementalDiff, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
-import { getOrgByInstallationId, getLastPRScanResult, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
+import { getDiff, getIncrementalDiff, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun } from "../../lib/github";
+import { getOrgByInstallationId, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, scanExistsForCommit, saveScan, claimWebhookKey, releaseWebhookKey } from "../../db/queries";
 import { dispatchScan } from "../../lib/queue";
 import { deferScan } from "../../lib/settle";
 
@@ -55,11 +58,12 @@ const LOCKFILE_DIFF = [
   '+  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"',
 ].join("\n");
 
-function payload(over: {login?: string; type?: string; title?: string; ref?: string; action?: string; private?: boolean} = {}): Record<string, unknown> {
+function payload(over: {login?: string; type?: string; title?: string; ref?: string; action?: string; private?: boolean; draft?: boolean} = {}): Record<string, unknown> {
   return {
     action: over.action ?? "opened",
     pull_request: {
       number: 7,
+      draft: over.draft ?? false,
       title: over.title ?? "Add token check",
       user: {login: over.login ?? "dev", type: over.type ?? "User"},
       head: {sha: "abc1234", ref: over.ref ?? "feat/x"},
@@ -264,5 +268,76 @@ describe("handlePR — pushes to an open PR", () => {
     await handlePR(push());
     expect(getDiff).toHaveBeenCalled();
     expect((dispatchScan as jest.Mock).mock.calls[0][0]).toMatchObject({incremental: false});
+  });
+});
+
+describe("handlePR — a push with nothing to scan", () => {
+  const push = () => payload({action: "synchronize"});
+  const issue = {severity: "high", file_path: "src/api.ts"};
+
+  beforeEach(() => {
+    (deferScan as jest.Mock).mockResolvedValue(false);
+    (getLastPRScanResult as jest.Mock).mockResolvedValue({findingsCount: 1, commitSha: "last111"});
+    (getIncrementalDiff as jest.Mock).mockResolvedValue(LOCKFILE_DIFF);
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([]);
+    (getUnreadPaths as jest.Mock).mockResolvedValue([]);
+  });
+
+  it("keeps the check failing while earlier issues are open", async () => {
+    (getOpenPRFindings as jest.Mock).mockResolvedValue([issue]);
+    await handlePR(push());
+    await flush();
+    expect(postCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", [], [issue], 42, undefined);
+    expect(postSkippedCheckRun).not.toHaveBeenCalled();
+  });
+
+  it("still names files an earlier scan could not read", async () => {
+    (getUnreadPaths as jest.Mock).mockResolvedValue(["src/big.ts"]);
+    await handlePR(push());
+    expect((postCheckRun as jest.Mock).mock.calls[0][5]).toMatchObject({unreadPaths: ["src/big.ts"]});
+  });
+
+  it("is neutral when nothing is open", async () => {
+    await handlePR(push());
+    await flush();
+    expect(postCheckRun).not.toHaveBeenCalled();
+    expect(postSkippedCheckRun).toHaveBeenCalledWith("acme/app", "abc1234", 42, "no_scannable_changes");
+  });
+
+  it("does not clear the check when open issues can't be looked up", async () => {
+    (getOpenPRFindings as jest.Mock).mockRejectedValue(new Error("db down"));
+    await expect(handlePR(push())).rejects.toThrow("db down");
+    await flush();
+    expect(postSkippedCheckRun).not.toHaveBeenCalled();
+    expect(postIncompleteCheckRun).toHaveBeenCalled();
+  });
+});
+
+describe("handlePR — drafts", () => {
+  beforeEach(() => {
+    (deferScan as jest.Mock).mockResolvedValue(true);
+    (getLastPRScanResult as jest.Mock).mockResolvedValue(null);
+  });
+
+  it.each(["opened", "synchronize", "reopened"])("does nothing on %s, and leaves the commit unclaimed", async (action) => {
+    await handlePR(payload({action, draft: true}));
+    await flush();
+    expect(claimWebhookKey).not.toHaveBeenCalled();
+    expect(saveScan).not.toHaveBeenCalled();
+    expect(postSkippedCheckRun).not.toHaveBeenCalled();
+  });
+
+  it("scans the whole PR at once when it is marked ready", async () => {
+    await handlePR(payload({action: "ready_for_review"}));
+    expect(deferScan).not.toHaveBeenCalled();
+    expect(getDiff).toHaveBeenCalled();
+    expect(dispatchScan).toHaveBeenCalledTimes(1);
+  });
+
+  it("scans only what is new when an earlier commit already has a result", async () => {
+    (getLastPRScanResult as jest.Mock).mockResolvedValue({findingsCount: 1, commitSha: "last111"});
+    (getIncrementalDiff as jest.Mock).mockResolvedValue(CODE_DIFF);
+    await handlePR(payload({action: "ready_for_review"}));
+    expect(getIncrementalDiff).toHaveBeenCalledWith("acme/app", "last111", "abc1234", 42);
   });
 });
