@@ -10,6 +10,8 @@ import {
   verifyRepoInstallation,
   getOrgByRepoId,
   getRepoRow,
+  getScanSettings,
+  saveUnreadPaths,
   tryClaimSweepTrial,
   refundSweepTrial,
   tryClaimMonthlySweep,
@@ -17,8 +19,11 @@ import {
   recordAiUsage,
   recordFailedAiUsage,
 } from "../db/queries";
-import {truncateDiff, extractScannablePaths} from "../lib/differ";
+import {hasScannableContent, splitIgnored} from "../lib/differ";
+import {isIgnoredPath} from "../lib/repoSettings";
+import {findSecrets} from "../lib/secretsDetector";
 import {asyncRoute} from "./asyncRoute";
+import type {AIAnalysisResult} from "../../../../packages/scanner-contract/types";
 import {manualScanBlockReason} from "../lib/entitlement";
 
 const router = express.Router();
@@ -43,6 +48,10 @@ router.post(
       res
         .status(400)
         .json({error: "repoId and installationId are required"});
+      return;
+    }
+    if (typeof branch !== "string" || !branch || branch.length > 255) {
+      res.status(400).json({error: "Choose a branch to sweep"});
       return;
     }
 
@@ -116,16 +125,35 @@ router.post(
       }
     }
 
+    const refund = () =>
+      (usedMonthlyQuota ? refundMonthlySweep(org.id) : refundSweepTrial(org.id)).catch(() => {});
+
     const startedAt = Date.now();
     let scan: {id: string} | undefined;
 
     try {
-      const diff = await getSweepDiff(repoFullName, branch, installationId);
-      if (!diff || diff.length < 10) {
+      let fullDiff: string;
+      try {
+        fullDiff = await getSweepDiff(repoFullName, branch, installationId);
+      } catch (err) {
+        if ((err as {status?: number}).status !== 404) throw err;
+        await refund();
+        res.status(404).json({error: `Branch "${branch}" was not found on GitHub.`});
+        return;
+      }
+
+      const settings = await getScanSettings({id: repoId});
+      const {kept: diff, ignored} = splitIgnored(fullDiff ?? "", (path) => isIgnoredPath(settings, path));
+      const ignoredSecrets = findSecrets(ignored);
+      const hasCode = diff.length >= 10 && hasScannableContent(diff);
+      if (!hasCode && !ignoredSecrets.length) {
         // No scan ran, so refund the slot.
-        if (usedMonthlyQuota) await refundMonthlySweep(org.id).catch(() => {});
-        else await refundSweepTrial(org.id).catch(() => {});
-        res.status(422).json({error: "No diff found — push some commits first"});
+        await refund();
+        res.status(422).json({
+          error: ignored
+            ? "Only ignored files changed in the recent commits on this branch."
+            : "No diff found — push some commits first",
+        });
         return;
       }
 
@@ -151,13 +179,12 @@ router.post(
         repoSecurityContext,
       };
 
-      const result = await analyzeSecuritySweep(
-        truncateDiff(diff, 30000),
-        context,
-        classification,
-      );
+      const result: AIAnalysisResult = hasCode
+        ? await analyzeSecuritySweep(diff, context, classification)
+        : {issues: [], summary: "Only ignored files changed, so they were checked for leaked secrets."};
+      const issues = [...(result.issues ?? []), ...ignoredSecrets];
+      const unread = result.paths_unread ?? [];
       const {
-        issues = [],
         summary = "",
         threat_model,
         attack_chains,
@@ -166,6 +193,8 @@ router.post(
         tokens_in = 0,
         tokens_out = 0,
         model_name,
+        coverage,
+        paths_read = [],
       } = result;
 
       let findings: Awaited<ReturnType<typeof saveFindings>> = [];
@@ -182,16 +211,24 @@ router.post(
         repoId,
       }).catch((err: Error) => console.error("[sweep] recordAiUsage failed:", err.message));
 
+      if (unread.length) {
+        await saveUnreadPaths(scan.id, unread).catch((err: Error) =>
+          console.error("[sweep] saveUnreadPaths failed:", err.message),
+        );
+      }
+
       await updateScanStatus(scan.id, issues, Date.now() - startedAt, "complete", {
         tokensIn: tokens_in,
         tokensOut: tokens_out,
         modelName: model_name,
-        // A sweep reads its whole diff, so every path in it may supersede old findings.
-        examinedPaths: extractScannablePaths(diff),
+        // Files that didn't fit were never read, so their earlier findings stay open.
+        examinedPaths: paths_read,
       });
 
       res.json({
         scanId: scan.id,
+        branch,
+        coverage,
         findings,
         summary,
         scan_mode,
@@ -210,8 +247,7 @@ router.post(
           errorDetail: errorMessage,
         }).catch(() => {});
       }
-      if (usedMonthlyQuota) await refundMonthlySweep(org.id).catch(() => {});
-      else await refundSweepTrial(org.id).catch(() => {});
+      await refund();
       // Never expose raw error messages to callers.
       res.status(500).json({error: "Sweep failed. Please try again."});
     }
