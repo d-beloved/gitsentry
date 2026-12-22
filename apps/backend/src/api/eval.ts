@@ -12,6 +12,7 @@ import {
   createEvalRun,
   saveEvalCase,
   completeEvalRun,
+  recordAiUsage,
   failEvalRun,
   evalRunInFlight,
 } from "../db/queries";
@@ -71,18 +72,20 @@ router.post(
     // Respond before the sweep starts so a proxy timeout can't lose the run id.
     res.status(202).json({runId, fixturesTotal, ...config});
 
-    void runSweep(runId);
+    void runSweep(runId, config.model);
   }),
 );
 
 // Every throw must be caught: an unhandled rejection would kill the worker mid-scan.
-async function runSweep(runId: string): Promise<void> {
+async function runSweep(runId: string, model: string): Promise<void> {
   console.log(`[eval] run ${runId} started`);
   try {
     let done = 0;
     const result = await runEval(async (c) => {
       done++;
       await saveEvalCase(runId, c, done);
+      // Per case, so a run that dies partway still books what it spent.
+      await recordAiUsage({surface: "eval", model, tokensIn: c.tokensIn, tokensOut: c.tokensOut});
     });
     await completeEvalRun(runId, result);
     console.log(

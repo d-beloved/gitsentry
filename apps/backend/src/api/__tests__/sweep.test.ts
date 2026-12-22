@@ -12,6 +12,7 @@ jest.mock("../../db/queries", () => ({
   refundSweepTrial: jest.fn().mockResolvedValue(undefined),
   tryClaimMonthlySweep: jest.fn(),
   refundMonthlySweep: jest.fn().mockResolvedValue(undefined),
+  recordFailedAiUsage: jest.fn(),
   recordAiUsage: jest.fn(),
 }));
 

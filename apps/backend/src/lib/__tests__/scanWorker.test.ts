@@ -10,6 +10,7 @@ jest.mock("../../db/queries", () => ({
   getPreviousPRCommentId: jest.fn(),
   getOpenPRFindings: jest.fn(),
   updateScanCommentId: jest.fn(),
+  recordFailedAiUsage: jest.fn(),
   recordAiUsage: jest.fn(),
   scanQuotaAlreadyClaimed: jest.fn(),
   markScanQuotaClaimed: jest.fn(),

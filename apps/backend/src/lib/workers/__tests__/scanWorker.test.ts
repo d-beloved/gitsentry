@@ -32,6 +32,7 @@ jest.mock("../../../db/queries", () => ({
   getOpenPRFindings: jest.fn().mockResolvedValue([]),
   getFindingRefs: jest.fn().mockResolvedValue(new Map()),
   updateScanCommentId: jest.fn().mockResolvedValue(undefined),
+  recordFailedAiUsage: jest.fn(),
   recordAiUsage: jest.fn().mockResolvedValue(undefined),
   scanQuotaAlreadyClaimed: jest.fn().mockResolvedValue(false),
   markScanQuotaClaimed: jest.fn().mockResolvedValue(undefined),

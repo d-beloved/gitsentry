@@ -2,6 +2,7 @@ import {supabase} from "./client";
 import {countBySeverity} from "../lib/scorer";
 import {effectiveQuotaPeriod} from "../lib/quotaPeriod";
 import {matchExisting, type DedupeCandidate} from "../lib/dedupe";
+import {BilledError} from "../../../../packages/ai-provider/types";
 import type {Finding} from "../../../../packages/scanner-contract/types";
 import type {
   OrgRow,
@@ -414,7 +415,7 @@ export async function updateScanStatus(
 
 // AI usage ledger: one row per provider call, for total-spend accounting.
 
-export type AiUsageSurface = "pr_scan" | "security_sweep" | "discovery" | "classifier";
+export type AiUsageSurface = "pr_scan" | "security_sweep" | "discovery" | "classifier" | "eval";
 
 export async function recordAiUsage(params: {
   surface: AiUsageSurface;
@@ -436,6 +437,17 @@ export async function recordAiUsage(params: {
   });
 
   if (error) console.error("[ai_usage] recordAiUsage failed:", error.message);
+}
+
+/** Books a call that was billed and then failed; a no-op for errors that cost nothing. */
+export function recordFailedAiUsage(
+  err: unknown,
+  where: {surface: AiUsageSurface; scanId?: string | null; repoId?: string | null},
+): void {
+  if (!(err instanceof BilledError)) return;
+  recordAiUsage({...where, model: err.model, tokensIn: err.tokensIn, tokensOut: err.tokensOut}).catch(
+    (e: Error) => console.error("[ai_usage] recordFailedAiUsage failed:", e.message),
+  );
 }
 
 // Findings

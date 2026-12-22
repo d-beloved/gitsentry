@@ -40,6 +40,21 @@ export interface GenerateResponse {
   model: string;
 }
 
+/** A call that was billed but gave nothing usable; carries its tokens so the spend is still recorded. */
+export class BilledError extends Error {
+  constructor(message: string, readonly tokensIn: number, readonly tokensOut: number, readonly model: string) {
+    super(message);
+    this.name = "BilledError";
+  }
+}
+
+/** Tokens spent by a failed call; zero when the provider never reported any. */
+export function tokensSpent(err: unknown): { tokensIn: number; tokensOut: number } {
+  return err instanceof BilledError
+    ? { tokensIn: err.tokensIn, tokensOut: err.tokensOut }
+    : { tokensIn: 0, tokensOut: 0 };
+}
+
 export interface AIProvider {
   /** Label for logs and token-accounting rows. */
   readonly name: string;

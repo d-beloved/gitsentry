@@ -15,6 +15,7 @@ import {
   tryClaimMonthlySweep,
   refundMonthlySweep,
   recordAiUsage,
+  recordFailedAiUsage,
 } from "../db/queries";
 import {truncateDiff, extractScannablePaths} from "../lib/differ";
 import {asyncRoute} from "./asyncRoute";
@@ -201,6 +202,7 @@ router.post(
     } catch (err) {
       const errorMessage = err instanceof Error ? (err.stack ?? err.message) : String(err);
       console.error("[sweep] Failed:", errorMessage);
+      recordFailedAiUsage(err, {surface: "security_sweep", scanId: scan?.id, repoId});
       if (scan) {
         await updateScanStatus(scan.id, [], 0, "failed", {
           failureReason: "pipeline_error",
