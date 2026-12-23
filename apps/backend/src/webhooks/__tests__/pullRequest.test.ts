@@ -2,6 +2,9 @@
 jest.mock("../../lib/github", () => ({
   getDiff: jest.fn(),
   getIncrementalDiff: jest.fn(),
+  // An ordinary push: the last commit is in the PR's history, and the base has not moved.
+  getMergeBase: jest.fn(async (_repo: string, a: string) => (a === "last111" ? "last111" : "fork000")),
+  getPullRequest: jest.fn(async () => ({headSha: "abc1234", baseSha: "base000"})),
   postBotPRSkipComment: jest.fn().mockResolvedValue(undefined),
   postSyncSkipComment: jest.fn().mockResolvedValue(undefined),
   postSubscriptionPausedComment: jest.fn().mockResolvedValue(1),

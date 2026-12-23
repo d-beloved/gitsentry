@@ -1,6 +1,7 @@
-import { getDiff, getIncrementalDiff, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, postCheckProgress, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
+import { getDiff, getIncrementalDiff, getMergeBase, getPullRequest, postBotPRSkipComment, postSyncSkipComment, postSubscriptionPausedComment, postCheckRun, postSkippedCheckRun, postIncompleteCheckRun, postCheckProgress, hasRequiredCheck, type SkippedScanReason } from "../lib/github";
 import { saveScan, updateScanStatus, getOrgByInstallationId, scanExistsForCommit, getLastPRScanResult, getOpenPRFindings, getUnreadPaths, getScanSettings, getPreviousPRCommentId, updateScanCommentId, getRepoIdByFullName, claimWebhookKey, releaseWebhookKey } from "../db/queries";
 import { parseDiffStats, fitJobDiff, hasScannableContent } from "../lib/differ";
+import { keepOwnChanges } from "../lib/ownChanges";
 import { isDependencyBot, isReleaseAutomationPR } from "../lib/botDetection";
 import { dispatchScan } from "../lib/queue";
 import { deferScan, settleSeconds } from "../lib/settle";
@@ -298,18 +299,46 @@ export async function abandonPRScan(input: PRScanInput, org?: Org): Promise<void
   await releaseWebhookKey(commitKeyFor(input.repo.githubId, input.headSha));
 }
 
-/** The changes to scan, and whether they are only part of the PR. */
-async function getPRChanges(
-  input: PRScanInput,
-  sinceSha: string | null | undefined,
-): Promise<{diff: string; incremental: boolean}> {
-  const {repo, prNumber, headSha, installationId} = input;
+interface PRChanges {
+  diff: string;
+  /** The diff is only part of the PR. */
+  incremental: boolean;
+  /** The push only merged the base branch in, so there is nothing new to scan. */
+  baseOnly?: boolean;
+}
+
+/** The PR's own changes since `sinceSha`, or null when that commit is no longer in its history. */
+async function getChangesSince(input: PRScanInput, sinceSha: string): Promise<PRChanges | null> {
+  const {repo: {fullName}, prNumber, headSha, installationId} = input;
+  const mergeBase = (a: string, b: string) => getMergeBase(fullName, a, b, installationId);
+  const compare = (a: string, b: string) => getIncrementalDiff(fullName, a, b, installationId);
+
+  const [common, {baseSha}] = await Promise.all([
+    mergeBase(sinceSha, headSha),
+    getPullRequest(fullName, prNumber, installationId),
+  ]);
+  if (common !== sinceSha) return null;
+
+  const [baseBefore, baseNow] = await Promise.all([mergeBase(baseSha, sinceSha), mergeBase(baseSha, headSha)]);
+  if (baseBefore === baseNow) return {diff: await compare(sinceSha, headSha), incremental: true};
+
+  const [sinceLast, before, now] = await Promise.all([
+    compare(sinceSha, headSha),
+    compare(baseBefore, sinceSha),
+    compare(baseNow, headSha),
+  ]);
+  const diff = keepOwnChanges(sinceLast, before, now);
+  return {diff, incremental: true, baseOnly: !diff};
+}
+
+/** The changes to scan. Falls back to the whole PR when what is new can't be worked out. */
+async function getPRChanges(input: PRScanInput, sinceSha: string | null | undefined): Promise<PRChanges> {
+  const {repo, prNumber, installationId} = input;
   if (sinceSha) {
     try {
-      return {
-        diff: await getIncrementalDiff(repo.fullName, sinceSha, headSha, installationId),
-        incremental: true,
-      };
+      const changes = await getChangesSince(input, sinceSha);
+      if (changes) return changes;
+      console.log(`[PR] History of ${repo.fullName}#${prNumber} was rewritten — scanning the whole PR`);
     } catch (err) {
       console.warn(`[PR] Incremental diff failed for ${repo.fullName}#${prNumber}:`, (err as Error).message);
     }
@@ -336,14 +365,14 @@ export async function postStoredResult(
 }
 
 /** A push with nothing to scan must not clear issues, or unread files, left from earlier ones. */
-async function reportStillOpen(input: PRScanInput, org: Org | undefined): Promise<boolean> {
+async function reportStillOpen(input: PRScanInput, org: Org | undefined, onlyIfOpen = true): Promise<boolean> {
   const {repo, prNumber, headSha, installationId} = input;
   const resolved = org === undefined ? await getOrgByInstallationId(installationId) : org;
   if (!hasRequiredCheck(resolved) || isLapsedSubscription(resolved)) return false;
 
   const repoId = await getRepoIdByFullName(repo.fullName);
   if (!repoId) return false;
-  return postStoredResult({fullName: repo.fullName, headSha, installationId, repoId, prNumber}, true);
+  return postStoredResult({fullName: repo.fullName, headSha, installationId, repoId, prNumber}, onlyIfOpen);
 }
 
 /** `org` undefined = not fetched yet. */
@@ -353,7 +382,15 @@ export async function startPRScan(input: PRScanInput, org?: Org): Promise<void> 
 
   // From the last commit with a result, not the last push: pushes in between may never have been scanned.
   const lastScan = isUpdate ? await getLastPRScanResult(repo.githubId, prNumber) : null;
-  const {diff, incremental} = await getPRChanges(input, lastScan?.commitSha);
+  const {diff, incremental, baseOnly} = await getPRChanges(input, lastScan?.commitSha);
+
+  // The PR's own code is as it was last scanned, so that result still stands, clean or not.
+  if (baseOnly) {
+    console.log(`[PR] Skipping ${repo.fullName}#${prNumber} — the push only merged the base branch in`);
+    if (await reportStillOpen(input, org, false)) return;
+    releaseCheck(repo.fullName, headSha, installationId, "no_scannable_changes", org);
+    return;
+  }
 
   if (isUpdate && org?.plan === "starter" && lastScan?.findingsCount === 0) {
     const {linesAdded} = parseDiffStats(diff);
