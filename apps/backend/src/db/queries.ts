@@ -809,7 +809,7 @@ export async function getPRCommentTargets(scanIds: string[]): Promise<PRCommentT
   if (!scanIds.length) return [];
   const {data, error} = await supabase
     .from("scans")
-    .select("repo_id, trigger_ref, repos(full_name, installation_id)")
+    .select("repo_id, trigger_ref, repos!scans_repo_id_fkey(full_name, installation_id)")
     .in("id", scanIds)
     .eq("trigger_type", "pull_request");
   if (error) throw new Error(`getPRCommentTargets: ${error.message}`);
@@ -1345,7 +1345,7 @@ export interface StrandedScanRow {
 // commit_sha/trigger_*/installation_id are for the check run the reaper closes out.
 const STRANDED_COLUMNS =
   "id, repo_id, created_at, started_at, quota_claimed, credit_refunded, " +
-  "trigger_type, trigger_ref, commit_sha, repos(full_name, installation_id)";
+  "trigger_type, trigger_ref, commit_sha, repos!scans_repo_id_fkey(full_name, installation_id)";
 
 // Never-started scans are judged by queue age (must exceed any plausible backlog wait);
 // started scans by run age of the current attempt. The two sets are disjoint.
