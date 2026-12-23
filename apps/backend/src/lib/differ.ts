@@ -60,7 +60,7 @@ export function truncateDiff(diffText: string, maxBytes: number = MAX_DIFF_BYTES
 type ParsedFile = ReturnType<typeof parseDiff>[number];
 
 /** A deleted file is reported under its old path, not /dev/null. */
-function pathOf(file: ParsedFile): string {
+export function pathOf(file: ParsedFile): string {
   if (file.to && file.to !== "/dev/null") return file.to;
   return file.from ?? file.to ?? "unknown";
 }

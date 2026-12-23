@@ -198,6 +198,21 @@ export async function getPushDiff(
   return response.data as unknown as string;
 }
 
+export async function getFileAt(
+  repoFullName: string,
+  path: string,
+  ref: string,
+  installationId: number,
+): Promise<string> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const {data} = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
+    owner, repo, path, ref, headers: {accept: "application/vnd.github.raw+json"},
+  });
+  if (typeof data !== "string") throw new Error(`${path} is not a readable file`);
+  return data;
+}
+
 export async function postPRReview(
   repoFullName: string,
   prNumber: number,
@@ -409,7 +424,7 @@ export function formatReviewBody(
   if (carried.length) {
     body += `#### Still open from earlier commits\n\n`;
     body += issues.length === 0
-      ? `> The latest commits are clean, but these issues from earlier in the PR have not been addressed. This scan did not re-read the files they live in, so they stand until a commit touches that code.\n\n`
+      ? `> The latest commits are clean, but these issues from earlier in the PR have not been addressed. This scan did not re-read the code they live in, so they stand until a commit touches that code.\n\n`
       : `> Raised by an earlier scan of this PR and not yet addressed. Line numbers are from the commit that raised them and may have shifted.\n\n`;
     for (const issue of sortBySeverity(carried)) body += formatIssue(issue);
   }

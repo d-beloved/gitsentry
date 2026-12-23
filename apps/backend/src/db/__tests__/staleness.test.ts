@@ -90,6 +90,15 @@ describe("scan completion — what a scan is allowed to retire", () => {
     );
   });
 
+  it("leaves findings whose own code was not read", async () => {
+    await updateScanStatus("scan-current", [], 100, "complete", {
+      examinedPaths: ["src/x.ts"], stillOpen: ["f1", "f2"],
+    });
+    await flush();
+
+    expect(argsOf(stalenessWrite()!, "not")).toEqual(["id", "in", "(f1,f2)"]);
+  });
+
   it("retires nothing when the scan examined no files", async () => {
     await updateScanStatus("scan-current", [], 100, "complete", {
       examinedPaths: [],
