@@ -1660,7 +1660,7 @@ export async function evalRunInFlight(): Promise<boolean> {
 
 export interface QuotaAlertTarget {
   slackWebhook: string | null;
-  email: string | null;
+  emails: string[];
 }
 
 /** Bought scans the org can still use. 0 on error: only used for the number we show. */
@@ -1738,7 +1738,7 @@ export async function claimQuotaAlert(
   return (data as {level: number; used: number; total: number}[] | null)?.[0] ?? null;
 }
 
-/** The org's alert settings, or the owner's email when none are set. */
+/** The org's Slack webhook, if set, plus the alert email and every owner's inbox. */
 export async function getQuotaAlertTarget(orgId: string): Promise<QuotaAlertTarget> {
   const {data: org} = await supabase
     .from("orgs")
@@ -1746,15 +1746,29 @@ export async function getQuotaAlertTarget(orgId: string): Promise<QuotaAlertTarg
     .eq("id", orgId)
     .single();
   const slackWebhook = (org?.alert_slack_webhook as string | null) || null;
-  const email = (org?.alert_email as string | null) || null;
-  if (slackWebhook || email) return {slackWebhook, email};
+  const alertEmail = (org?.alert_email as string | null) || null;
+  return {slackWebhook, emails: uniqueEmails([alertEmail, ...(await getOwnerEmails(orgId))])};
+}
 
-  const {data: owners} = await supabase
-    .from("users")
-    .select("email")
-    .eq("org_id", orgId)
-    .eq("role", "owner")
-    .not("email", "is", null)
-    .limit(1);
-  return {slackWebhook: null, email: (owners?.[0]?.email as string | undefined) ?? null};
+function uniqueEmails(emails: (string | null)[]): string[] {
+  const seen = new Map<string, string>();
+  for (const email of emails) {
+    const clean = email?.trim();
+    if (clean && !seen.has(clean.toLowerCase())) seen.set(clean.toLowerCase(), clean);
+  }
+  return [...seen.values()];
+}
+
+// Owners who have never signed in have no users row, so they can't be reached.
+async function getOwnerEmails(orgId: string): Promise<string[]> {
+  // users.org_id is the personal account, so a GitHub organization's owners are in org_members.
+  const [direct, members] = await Promise.all([
+    supabase.from("users").select("email").eq("org_id", orgId).eq("role", "owner").not("email", "is", null),
+    supabase.from("org_members").select("github_id").eq("org_id", orgId).eq("role", "owner"),
+  ]);
+  const ids = (members.data ?? []).map((m) => m.github_id as number);
+  const viaMembers = ids.length
+    ? await supabase.from("users").select("email").in("github_id", ids).not("email", "is", null)
+    : {data: []};
+  return [...(direct.data ?? []), ...(viaMembers.data ?? [])].map((u) => u.email as string);
 }
