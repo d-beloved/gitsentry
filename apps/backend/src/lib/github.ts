@@ -177,6 +177,22 @@ export async function getIncrementalDiff(
   return response.data as unknown as string;
 }
 
+/** The commit where two branches last met. */
+export async function getMergeBase(
+  repoFullName: string,
+  a: string,
+  b: string,
+  installationId: number,
+): Promise<string> {
+  const octokit = await getOctokit(installationId);
+  const [owner, repo] = repoFullName.split("/");
+  const {data} = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+    // Files are listed on the first page only, so this keeps the reply small.
+    owner, repo, basehead: `${a}...${b}`, per_page: 1, page: 2,
+  });
+  return data.merge_base_commit.sha;
+}
+
 export async function getPushDiff(
   repoFullName: string,
   commitSha: string,
