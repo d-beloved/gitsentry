@@ -458,7 +458,7 @@ export function quotaAlertText({level, used, limit, plan}: QuotaAlert): {title: 
 }
 
 export async function sendQuotaAlert(
-  target: {slackWebhook: string | null; email: string | null},
+  target: {slackWebhook: string | null; emails: string[]},
   alert: QuotaAlert,
 ): Promise<void> {
   const {title, detail} = quotaAlertText(alert);
@@ -472,9 +472,9 @@ export async function sendQuotaAlert(
       ),
     );
   }
-  if (target.email) {
+  if (target.emails.length) {
     sends.push(
-      sendQuotaEmail(target.email, title, detail, link).catch((err: Error) =>
+      sendQuotaEmails(target.emails, title, detail, link).catch((err: Error) =>
         console.error("[notifier] quota email failed:", err.message),
       ),
     );
@@ -497,7 +497,8 @@ async function postQuotaToSlack(webhookUrl: string, title: string, detail: strin
   if (!res.ok) throw new Error(`Slack webhook returned HTTP ${res.status}`);
 }
 
-async function sendQuotaEmail(to: string, title: string, detail: string, link: string): Promise<void> {
+/** One request, but a separate email each, so owners don't see each other's addresses. */
+async function sendQuotaEmails(recipients: string[], title: string, detail: string, link: string): Promise<void> {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
     console.warn("[notifier] RESEND_API_KEY not set — skipping quota email");
@@ -524,10 +525,12 @@ async function sendQuotaEmail(to: string, title: string, detail: string, link: s
   </div>
 </body>
 </html>`;
-  const res = await fetch("https://api.resend.com/emails", {
+  const res = await fetch("https://api.resend.com/emails/batch", {
     method: "POST",
     headers: {Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json"},
-    body: JSON.stringify({from: FROM_EMAIL, to: [to], subject: `Gitsentry.dev: ${title}`, html}),
+    body: JSON.stringify(
+      recipients.slice(0, 100).map((to) => ({from: FROM_EMAIL, to: [to], subject: `Gitsentry.dev: ${title}`, html})),
+    ),
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
   });
   if (!res.ok) {
