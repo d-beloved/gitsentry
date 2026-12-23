@@ -888,6 +888,8 @@ GRANT EXECUTE ON FUNCTION refund_scan_pack(TEXT) TO service_role;
 
 -- Monthly check-in emails: an on/off switch, and what the daily job may do. Off until switched on.
 ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS automatic BOOLEAN NOT NULL DEFAULT FALSE;
+-- The merged changes a written draft came from, so its claims can be checked.
+ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS sources JSONB;
 
 -- One row. last_month stays set when a draft is deleted, so deleting one skips that month.
 CREATE TABLE IF NOT EXISTS email_schedule (
