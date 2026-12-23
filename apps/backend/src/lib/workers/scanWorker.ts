@@ -10,6 +10,7 @@ import {
   postIncompleteCheckRun,
   postCheckProgress,
   postSubscriptionPausedComment,
+  getFileAt,
   hasRequiredCheck,
   type SkippedScanReason,
 } from "../github";
@@ -18,6 +19,7 @@ import { extractScannablePaths, fingerprintChanges, hasScannableContent, splitIg
 import { isIgnoredPath, withoutIgnored, type RepoScanSettings } from "../repoSettings";
 import { findSecrets } from "../secretsDetector";
 import { isSameIssue } from "../dedupe";
+import { findUnreadIssues } from "../unreadIssues";
 import { findRepeat } from "../repeatScan";
 import {
   saveFindings,
@@ -372,6 +374,7 @@ export async function processScanJob(
     ];
     const unreadNow = result.paths_unread ?? [];
 
+    let openLoaded = true;
     const [previousComment, priorOpen, unreadBefore] = await Promise.all([
       prNumber != null ? getPreviousPRCommentId(repoId, prNumber) : Promise.resolve(null),
       prNumber != null
@@ -379,6 +382,7 @@ export async function processScanJob(
             .then((open) => withoutIgnored(settings, open))
             .catch((err: Error) => {
               console.error("[findings] getOpenPRFindings failed:", err.message);
+              openLoaded = false;
               return [] as Finding[];
             })
         : Promise.resolve([] as Finding[]),
@@ -402,18 +406,38 @@ export async function processScanJob(
     // An issue already dismissed elsewhere stays off this PR too.
     const findings = saved.filter((f) => !f.is_false_positive);
 
-    // Findings in files this scan didn't re-read carry forward rather than vanish.
+    // Findings in code this scan didn't re-read carry forward rather than vanish.
     const examined = new Set(examinedPaths);
     const reportedNow = new Set(findings.map((f) => f.file_path));
-    const carried = priorOpen.filter(
-      (f) =>
-        !examined.has(f.file_path) &&
-        (!reportedNow.has(f.file_path) || unreadFiles.has(f.file_path)),
+    const inExamined = priorOpen.filter((f) => examined.has(f.file_path));
+    const stillOpen = data.incremental
+      ? await findUnreadIssues({
+          diff: data.diff,
+          open: inExamined,
+          reported: saved,
+          contextShown: !result.coverage?.truncated,
+          readFile: (path) =>
+            withTimeout(
+              commitSha
+                ? getFileAt(repoFullName, path, commitSha, installationId)
+                : Promise.reject(new Error("no commit to read from")),
+              15_000,
+              "getFileAt",
+            ),
+        }).catch((err: Error) => {
+          console.error("[findings] findUnreadIssues failed:", err.message);
+          return inExamined;
+        })
+      : [];
+    const carried = priorOpen.filter((f) =>
+      examined.has(f.file_path)
+        ? stillOpen.includes(f)
+        : !reportedNow.has(f.file_path) || unreadFiles.has(f.file_path),
     );
 
     if (carried.length) {
       console.log(
-        `[worker] Scan ${scanId} carrying ${carried.length} open finding(s) in files it did not re-read: ${[
+        `[worker] Scan ${scanId} carrying ${carried.length} open finding(s) in code it did not re-read: ${[
           ...new Set(carried.map((f) => f.file_path)),
         ].join(", ")}`,
       );
@@ -479,7 +503,9 @@ export async function processScanJob(
       tokensIn: tokens_in ?? 0,
       tokensOut: tokens_out ?? 0,
       modelName: model_name,
-      examinedPaths,
+      // Part of a file clears nothing unless we know what was open in it.
+      examinedPaths: data.incremental && !openLoaded ? [] : examinedPaths,
+      ...(stillOpen.length ? {stillOpen: stillOpen.flatMap((f) => f.id ?? [])} : {}),
     });
 
     // Only what a finished scan read in full may excuse a later push from being scanned.

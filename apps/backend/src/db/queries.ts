@@ -463,6 +463,8 @@ export async function updateScanStatus(
     errorDetail?: string;
     /** Files this scan read; only findings in these can be marked stale. Omit to supersede nothing. */
     examinedPaths?: string[];
+    /** Findings in those files whose own code was not read, so they stay open. */
+    stillOpen?: string[];
   },
 ): Promise<boolean> {
   const {critical, high, medium, low} = countBySeverity(issues);
@@ -506,7 +508,7 @@ export async function updateScanStatus(
     updatePublicStats({findings: issues.length, critical}).catch((err) => {
       console.error("[stats] update failed:", err);
     });
-    markStaleFindings(scanId, opts?.examinedPaths ?? []).catch((err) => {
+    markStaleFindings(scanId, opts?.examinedPaths ?? [], opts?.stillOpen ?? []).catch((err) => {
       console.error("[staleness] mark stale failed:", err);
     });
   }
@@ -998,6 +1000,7 @@ async function updatePublicStats(params: {
 async function markStaleFindings(
   scanId: string,
   examinedPaths: string[],
+  stillOpen: string[],
 ): Promise<void> {
   if (!examinedPaths.length) return;
 
@@ -1020,15 +1023,16 @@ async function markStaleFindings(
 
   if (!prevScans?.length) return;
 
-  const {data: retired} = await supabase
+  let retire = supabase
     .from("findings")
     .update({is_stale: true})
     .in("scan_id", prevScans.map((s) => (s as {id: string}).id))
     .in("file_path", examinedPaths)
     .eq("is_resolved", false)
     .eq("is_false_positive", false)
-    .eq("is_stale", false)
-    .select("id");
+    .eq("is_stale", false);
+  if (stillOpen.length) retire = retire.not("id", "in", `(${stillOpen.join(",")})`);
+  const {data: retired} = await retire.select("id");
 
   const retiredIds = ((retired ?? []) as {id: string}[]).map((r) => r.id);
   if (retiredIds.length) await promoteDuplicates(retiredIds);
