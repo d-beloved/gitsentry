@@ -401,7 +401,7 @@ describe("processScanJob — required check resolution", () => {
     await processScanJob(baseJob);
 
     expect(postSkippedCheckRun).toHaveBeenCalledWith(
-      "acme/app", "abc1234", 42, "quota_exceeded", { plan: "pro", limit: 500 },
+      "acme/app", "abc1234", 42, "quota_exceeded", { plan: "pro", limit: 300 },
     );
   });
 

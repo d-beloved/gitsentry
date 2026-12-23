@@ -765,11 +765,11 @@ export async function postSkippedCheckRun(
   const copy = SKIP_COPY[reason];
   const summary =
     reason === "quota_exceeded"
-      ? `This PR was **not scanned for security issues**: the ${
-          PLAN_LABELS[quota?.plan ?? "free"] ?? "Free"
-        } plan includes ${quota?.limit ?? 10} scans per month and this month's are used up.\n\n` +
-        `Scanning resumes next month, or immediately on a higher plan — see your ` +
-        `[Gitsentry dashboard](${PRODUCT_URL}/dashboard).`
+      ? `This PR was **not scanned for security issues**: this month's ${
+          quota?.limit ?? 10
+        } scans on the ${PLAN_LABELS[quota?.plan ?? "free"] ?? "Free"} plan are used up.\n\n` +
+        `Scanning resumes next month, or as soon as you ` +
+        `[buy extra scans](${PRODUCT_URL}/dashboard/billing)${quota?.plan === "pro" ? "" : " or upgrade"}.`
       : copy.summary;
 
   await finishCheckRun({octokit, owner, repo}, headSha, "neutral", {title: copy.title, summary});
@@ -1165,10 +1165,11 @@ export async function postUpgradeComment(
   const [owner, repo] = repoFullName.split("/");
 
   const planLabel = PLAN_LABELS[plan] ?? "Free";
+  const buyLine = `**[Buy extra scans](${PRODUCT_URL}/dashboard/billing)** to keep scanning this month.`;
   const upgradeLine =
     plan === "pro"
-      ? `Your **${scanLimit} scans** for this month have all been used. Need a higher cap? [Contact us](${PRODUCT_URL}/dashboard/billing) about a custom plan.`
-      : `**[Upgrade](${PRODUCT_URL}/dashboard/billing)** for more monthly scans, private repo support, and on-demand security sweeps.`;
+      ? buyLine
+      : `${buyLine} Or upgrade for more scans every month${plan === "free" ? " and private repo support" : " and merge blocking"}.`;
 
   const body = [
     `## 🔐 ${PRODUCT_NAME} — ${planLabel} Plan Limit Reached`,

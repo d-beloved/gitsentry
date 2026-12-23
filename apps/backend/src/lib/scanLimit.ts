@@ -1,7 +1,7 @@
 import {effectiveQuotaPeriod, usageThisPeriod} from "./quotaPeriod";
 import type {OrgWithUsage} from "../db/types";
 
-export const PLAN_SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 500};
+export const PLAN_SCAN_LIMITS: Record<string, number> = {free: 10, starter: 50, pro: 300};
 
 type LimitOrg = Pick<
   OrgWithUsage,
