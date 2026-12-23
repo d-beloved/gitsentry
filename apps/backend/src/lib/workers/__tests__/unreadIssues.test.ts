@@ -40,6 +40,7 @@ import {join} from "path";
 import {analyzeCode} from "../../ai";
 import {getFileAt, postCheckRun, postPRReview} from "../../github";
 import {DEFAULT_SCAN_SETTINGS} from "../../repoSettings";
+import {findSpans} from "../../unreadIssues";
 import {getOpenPRFindings, getScanSettings, updateScanStatus} from "../../../db/queries";
 import {processScanJob} from "../scanWorker";
 
@@ -243,5 +244,22 @@ describe("leaked secrets", () => {
   it("keeps one that is still there beside the edit", async () => {
     await push(LEAK, change(LEAK, FLAW_LINE - 1, "function load(id, key) {"), [leaked]);
     expect(shownOpen()).toEqual(["old"]);
+  });
+
+  it("matches many masked parts in order, each gap bounded", () => {
+    expect(findSpans("k=aa;k=bb;end k=cc;", ["k=", ";k=", ";end"])).toEqual([{start: 0, end: 13}]);
+    expect(findSpans(`k=${"a".repeat(500)};`, ["k=", ";"])).toHaveLength(1);
+    expect(findSpans(`k=${"a".repeat(501)};`, ["k=", ";"])).toEqual([]);
+    expect(findSpans("k=a\nb;", ["k=", ";"])).toEqual([]);
+  });
+
+  it("stays fast on a file built to never quite match a snippet full of masks", async () => {
+    const hostile = [...BEFORE, "k=a ".repeat(50_000)];
+    const masks = `${"k=[REDACTED] ".repeat(25)}never`;
+    const started = performance.now();
+    await push(hostile, change(hostile, 2, "const changed = 1;"), [{...leaked, code_snippet: masks}]);
+
+    expect(shownOpen()).toEqual(["old"]);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 });

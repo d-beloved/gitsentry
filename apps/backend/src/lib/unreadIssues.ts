@@ -27,6 +27,8 @@ const NEARBY = 3;
 /** Shorter lines are too common to stand in for a whole snippet. */
 const MIN_LONE_LINE = 20;
 const MASKED = /…?\[REDACTED\]/;
+/** The most text a mask may stand for. */
+const MAX_MASKED = 500;
 
 const line = (text: string, ln: number, inDiff = false, removed = false): Line => ({
   text: normalizeSnippet(text), ln, inDiff, removed,
@@ -67,6 +69,53 @@ function rebuildOldFile(file: ParsedFile, current: string | null): OldFile {
   return {lines, whole: true};
 }
 
+/**
+ * Where the parts appear in order on one stretch, 1 to MAX_MASKED characters apart.
+ * Works from the last part back, so hostile text cannot make it backtrack as a regex would.
+ */
+export function findSpans(text: string, parts: string[]): {start: number; end: number}[] {
+  let starts: number[] = [];
+  let ends: number[] = [];
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    const isLast = i === parts.length - 1;
+    const joinedStarts: number[] = [];
+    const joinedEnds: number[] = [];
+    let next = 0;
+    let lineBreak = -1;
+    for (let at = text.indexOf(part); at !== -1; at = at < text.length ? text.indexOf(part, at + 1) : -1) {
+      const after = at + part.length;
+      if (isLast) {
+        joinedStarts.push(at);
+        joinedEnds.push(after);
+        continue;
+      }
+      while (next < starts.length && starts[next] <= after) next++;
+      if (next === starts.length) break;
+      if (lineBreak < after) {
+        const found = text.indexOf("\n", after);
+        lineBreak = found === -1 ? text.length : found;
+      }
+      if (starts[next] <= Math.min(after + MAX_MASKED, lineBreak)) {
+        joinedStarts.push(at);
+        joinedEnds.push(ends[next]);
+      }
+    }
+    if (!joinedStarts.length) return [];
+    starts = joinedStarts;
+    ends = joinedEnds;
+  }
+
+  const spans: {start: number; end: number}[] = [];
+  let last = 0;
+  starts.forEach((start, i) => {
+    if (start < last) return;
+    spans.push({start, end: ends[i]});
+    last = ends[i];
+  });
+  return spans;
+}
+
 /** Every place the snippet appears, as the lines it covers. */
 function findCode(lines: Line[], snippet: string | null): Line[][] {
   const wanted = (snippet ?? "").split("\n").map(normalizeSnippet).filter(Boolean);
@@ -81,12 +130,11 @@ function findCode(lines: Line[], snippet: string | null): Line[][] {
 
   for (const code of [wanted.join(" "), longest.length >= MIN_LONE_LINE ? longest : ""]) {
     if (!code) continue;
-    const parts = code.split(MASKED).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     let first = 0;
-    const found = [...text.matchAll(new RegExp(parts.join(".{1,500}?"), "g"))].map((m) => {
-      while (starts[first + 1] <= m.index) first++;
+    const found = findSpans(text, code.split(MASKED)).map((span) => {
+      while (starts[first + 1] <= span.start) first++;
       let end = first + 1;
-      while (starts[end] < m.index + m[0].length) end++;
+      while (starts[end] < span.end) end++;
       return filled.slice(first, end);
     });
     if (found.length) return found;
