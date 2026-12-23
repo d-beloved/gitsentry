@@ -6,6 +6,7 @@ import {quotaAlertText} from "../notifier";
 import {claimQuotaAlert, getQuotaAlertTarget} from "../../db/queries";
 
 const SLACK = "https://hooks.slack.com/services/x";
+const OWNERS = ["owner@example.test", "second@example.test"];
 const fetchMock = jest.fn();
 const realFetch = global.fetch;
 const realKey = process.env.RESEND_API_KEY;
@@ -16,7 +17,7 @@ beforeEach(() => {
   global.fetch = fetchMock as unknown as typeof fetch;
   process.env.RESEND_API_KEY = "test-key";
   (claimQuotaAlert as jest.Mock).mockResolvedValue({level: 80, used: 40});
-  (getQuotaAlertTarget as jest.Mock).mockResolvedValue({slackWebhook: SLACK, email: "owner@example.test"});
+  (getQuotaAlertTarget as jest.Mock).mockResolvedValue({slackWebhook: SLACK, emails: OWNERS});
   jest.spyOn(console, "error").mockImplementation(() => undefined);
 });
 
@@ -47,11 +48,9 @@ describe("quotaAlertText", () => {
 describe("warnIfQuotaLow", () => {
   it("sends to Slack and email when a level is newly reached", async () => {
     await warnIfQuotaLow("org-1", 50, "starter");
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([SLACK, "https://api.resend.com/emails"]);
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toMatchObject({
-      to: ["owner@example.test"],
-      subject: "Gitsentry.dev: 40 of 50 scans used",
-    });
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([SLACK, "https://api.resend.com/emails/batch"]);
+    const subject = "Gitsentry.dev: 40 of 50 scans used";
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toMatchObject(OWNERS.map((to) => ({to: [to], subject})));
   });
 
   it("sends nothing when no new level is reached", async () => {
@@ -69,9 +68,9 @@ describe("warnIfQuotaLow", () => {
     "http://127.0.0.1:6379/",
     "not a url",
   ])("never posts to %s, and still emails", async (slackWebhook) => {
-    (getQuotaAlertTarget as jest.Mock).mockResolvedValue({slackWebhook, email: "owner@example.test"});
+    (getQuotaAlertTarget as jest.Mock).mockResolvedValue({slackWebhook, emails: OWNERS});
     await warnIfQuotaLow("org-1", 50, "starter");
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["https://api.resend.com/emails"]);
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["https://api.resend.com/emails/batch"]);
   });
 
   it("doesn't follow redirects from Slack", async () => {

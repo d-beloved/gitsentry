@@ -33,22 +33,27 @@ const OWNER: Row = {github_id: 1, org_id: "org-1", role: "owner", email: "owner@
 describe("getQuotaAlertTarget", () => {
   it("adds the owner's inbox when only Slack is set", async () => {
     tables = {orgs: [org(SLACK, null)], users: [OWNER]};
-    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, email: "owner@example.test"});
+    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, emails: ["owner@example.test"]});
   });
 
-  it("prefers the alert email, alongside Slack", async () => {
+  it("adds the alert email to the owner, alongside Slack", async () => {
     tables = {orgs: [org(SLACK, "alerts@example.test")], users: [OWNER]};
-    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, email: "alerts@example.test"});
+    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, emails: ["alerts@example.test", "owner@example.test"]});
+  });
+
+  it("sends once when the alert email is also an owner's", async () => {
+    tables = {orgs: [org(null, "Owner@Example.test")], users: [OWNER]};
+    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: null, emails: ["Owner@Example.test"]});
   });
 
   it("uses the owner's inbox when nothing is set, or the alert email is blank", async () => {
     for (const email of [null, ""]) {
       tables = {orgs: [org(null, email)], users: [OWNER]};
-      expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: null, email: "owner@example.test"});
+      expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: null, emails: ["owner@example.test"]});
     }
   });
 
-  it("finds a GitHub organization's owner through its members", async () => {
+  it("finds every owner of a GitHub organization through its members", async () => {
     const elsewhere = {org_id: "personal", role: "owner"};
     tables = {
       orgs: [org(SLACK, null)],
@@ -67,11 +72,11 @@ describe("getQuotaAlertTarget", () => {
         {...elsewhere, github_id: 5, email: "other@example.test", created_at: "2026-01-01"},
       ],
     };
-    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, email: "first@example.test"});
+    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, emails: ["later@example.test", "first@example.test"]});
   });
 
   it("still sends to Slack when no inbox is known", async () => {
     tables = {orgs: [org(SLACK, null)], users: []};
-    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, email: null});
+    expect(await getQuotaAlertTarget("org-1")).toEqual({slackWebhook: SLACK, emails: []});
   });
 });
