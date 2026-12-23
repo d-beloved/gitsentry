@@ -472,56 +472,6 @@ $$;
 REVOKE ALL ON FUNCTION claim_quota_alert(UUID, INT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION claim_quota_alert(UUID, INT) TO service_role;
 
--- Extra scans given to an org by an admin, on top of its plan's monthly limit.
--- They count only while bonus_scans_month is the org's current quota period, so they end when it resets.
-ALTER TABLE orgs ADD COLUMN IF NOT EXISTS bonus_scans       INT NOT NULL DEFAULT 0;
-ALTER TABLE orgs ADD COLUMN IF NOT EXISTS bonus_scans_month TEXT;
-
--- One row per grant, for the record. A negative amount takes scans back.
-CREATE TABLE IF NOT EXISTS scan_grants (
-  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  org_id      UUID NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-  amount      INT NOT NULL CHECK (amount <> 0),
-  period      TEXT NOT NULL,
-  reason      TEXT NOT NULL,
-  granted_by  TEXT NOT NULL,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_scan_grants_created_at ON scan_grants(created_at DESC);
-ALTER TABLE scan_grants ENABLE ROW LEVEL SECURITY;
-
--- Adds to what was already given this period and records it, together. Returns the period's new total.
-CREATE OR REPLACE FUNCTION grant_scans(p_org_id UUID, p_amount INT, p_period TEXT, p_reason TEXT, p_granted_by TEXT)
-RETURNS INT
-LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
-DECLARE
-  v_total INT;
-BEGIN
-  SELECT CASE WHEN o.bonus_scans_month = p_period THEN o.bonus_scans ELSE 0 END + p_amount
-    INTO v_total
-    FROM orgs o
-   WHERE o.id = p_org_id
-     FOR UPDATE;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'grant_scans: org % not found', p_org_id;
-  END IF;
-  IF v_total < 0 THEN
-    RAISE EXCEPTION 'grant_scans: cannot take back more than was given';
-  END IF;
-
-  UPDATE orgs SET bonus_scans = v_total, bonus_scans_month = p_period WHERE id = p_org_id;
-  INSERT INTO scan_grants (org_id, amount, period, reason, granted_by)
-  VALUES (p_org_id, p_amount, p_period, p_reason, p_granted_by);
-  RETURN v_total;
-END;
-$$;
-
-REVOKE ALL ON FUNCTION grant_scans(UUID, INT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION grant_scans(UUID, INT, TEXT, TEXT, TEXT) TO service_role;
-
 -- News and check-in emails: who said yes or no, the drafts, and one row per person per send.
 -- No row means the person has not answered yet. Kept when an account is deleted, so a "no" lasts.
 CREATE TABLE IF NOT EXISTS email_preferences (
@@ -809,3 +759,53 @@ GRANT EXECUTE ON FUNCTION close_email_campaign(UUID)         TO service_role;
 GRANT EXECUTE ON FUNCTION claim_email_batch(UUID, INT, INT)  TO service_role;
 GRANT EXECUTE ON FUNCTION finish_email_batch(UUID, TEXT)     TO service_role;
 GRANT EXECUTE ON FUNCTION stop_email_campaign(UUID)          TO service_role;
+
+-- Extra scans given to an org by an admin, on top of its plan's monthly limit.
+-- They count only while bonus_scans_month is the org's current quota period, so they end when it resets.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS bonus_scans       INT NOT NULL DEFAULT 0;
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS bonus_scans_month TEXT;
+
+-- One row per grant, for the record. A negative amount takes scans back.
+CREATE TABLE IF NOT EXISTS scan_grants (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id      UUID NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  amount      INT NOT NULL CHECK (amount <> 0),
+  period      TEXT NOT NULL,
+  reason      TEXT NOT NULL,
+  granted_by  TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_scan_grants_created_at ON scan_grants(created_at DESC);
+ALTER TABLE scan_grants ENABLE ROW LEVEL SECURITY;
+
+-- Adds to what was already given this period and records it, together. Returns the period's new total.
+CREATE OR REPLACE FUNCTION grant_scans(p_org_id UUID, p_amount INT, p_period TEXT, p_reason TEXT, p_granted_by TEXT)
+RETURNS INT
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_total INT;
+BEGIN
+  SELECT CASE WHEN o.bonus_scans_month = p_period THEN o.bonus_scans ELSE 0 END + p_amount
+    INTO v_total
+    FROM orgs o
+   WHERE o.id = p_org_id
+     FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'grant_scans: org % not found', p_org_id;
+  END IF;
+  IF v_total < 0 THEN
+    RAISE EXCEPTION 'grant_scans: cannot take back more than was given';
+  END IF;
+
+  UPDATE orgs SET bonus_scans = v_total, bonus_scans_month = p_period WHERE id = p_org_id;
+  INSERT INTO scan_grants (org_id, amount, period, reason, granted_by)
+  VALUES (p_org_id, p_amount, p_period, p_reason, p_granted_by);
+  RETURN v_total;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION grant_scans(UUID, INT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION grant_scans(UUID, INT, TEXT, TEXT, TEXT) TO service_role;
