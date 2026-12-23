@@ -42,7 +42,10 @@ function builder(table: string): unknown {
 jest.mock("../../db/client", () => ({
   supabase: {from: (table: string) => builder(table)},
 }));
-jest.mock("../../lib/branchProtection", () => ({protectRepo: jest.fn().mockResolvedValue(undefined)}));
+jest.mock("../../lib/branchProtection", () => ({
+  ...jest.requireActual("../../lib/branchProtection"),
+  protectRepo: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../lib/github", () => ({
   removeBranchProtection: jest.fn().mockResolvedValue(undefined),
 }));

@@ -168,7 +168,7 @@ CREATE INDEX IF NOT EXISTS idx_scanned_changes_scan_id ON scanned_changes(scan_i
 ALTER TABLE scanned_changes ENABLE ROW LEVEL SECURITY;
 
 -- Organization members and the user's active org. Service role only.
--- move_subscription() lives in docs/migrations/017_given_scans.sql.
+-- move_subscription() lives in docs/migrations/018_scan_packs.sql.
 CREATE TABLE IF NOT EXISTS org_members (
   org_id     UUID NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
   github_id  BIGINT NOT NULL,
@@ -297,53 +297,84 @@ CREATE INDEX IF NOT EXISTS idx_findings_duplicate_of ON findings(duplicate_of);
 CREATE INDEX IF NOT EXISTS idx_findings_repo_file    ON findings(repo_id, file_path);
 CREATE INDEX IF NOT EXISTS idx_installations_installer ON installations(installer_github_id);
 
+-- Replaces the plan's monthly limit while the org is on a paid plan. NULL means the plan's own limit.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS monthly_scan_limit INT CHECK (monthly_scan_limit > 0);
+
+-- When a plan given by an admin goes back to Free. NULL means it has no end date.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS plan_ends_at TIMESTAMPTZ;
+
+-- Pack scans used in quota period pack_scans_period.
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS pack_scans_month  INT NOT NULL DEFAULT 0;
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS pack_scans_period TEXT;
+
+-- One row per purchase. A pack is used after the monthly scans, soonest to expire first.
+CREATE TABLE IF NOT EXISTS scan_packs (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id          UUID NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  transaction_id  TEXT NOT NULL UNIQUE,
+  scans_bought    INT NOT NULL CHECK (scans_bought > 0),
+  scans_left      INT NOT NULL CHECK (scans_left >= 0 AND scans_left <= scans_bought),
+  purchased_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at      TIMESTAMPTZ NOT NULL,
+  refunded_at     TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_scan_packs_org ON scan_packs(org_id, expires_at);
+ALTER TABLE scan_packs ENABLE ROW LEVEL SECURITY;
+
 -- RPC functions
 
--- Atomically claims a monthly scan slot; FALSE when the limit is reached.
--- FOR UPDATE closes the read-then-increment race.
-CREATE OR REPLACE FUNCTION try_claim_scan(
-  p_org_id  UUID,
-  p_month   TEXT,
-  p_limit   INT
-)
+-- Claims one scan: from the monthly limit first, then from a pack. FALSE when both are used up.
+CREATE OR REPLACE FUNCTION try_claim_scan(p_org_id UUID, p_month TEXT, p_limit INT)
 RETURNS BOOLEAN
-LANGUAGE plpgsql
-SECURITY DEFINER
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_count INT;
   v_month TEXT;
+  v_pack  UUID;
 BEGIN
-  SELECT scan_count_month, scan_month
-    INTO v_count, v_month
-    FROM orgs
-   WHERE id = p_org_id
+  SELECT o.scan_count_month, o.scan_month INTO v_count, v_month
+    FROM orgs o
+   WHERE o.id = p_org_id
      FOR UPDATE;
 
   IF NOT FOUND THEN
     RETURN FALSE;
   END IF;
 
-  -- New billing month: reset counter and grant the slot
   IF v_month IS DISTINCT FROM p_month THEN
-    UPDATE orgs
-       SET scan_count_month = 1,
-           scan_month       = p_month
-     WHERE id = p_org_id;
+    UPDATE orgs SET scan_count_month = 1, scan_month = p_month WHERE id = p_org_id;
     RETURN TRUE;
   END IF;
 
-  IF v_count >= p_limit THEN
+  IF v_count < p_limit THEN
+    UPDATE orgs SET scan_count_month = v_count + 1 WHERE id = p_org_id;
+    RETURN TRUE;
+  END IF;
+
+  SELECT p.id INTO v_pack
+    FROM scan_packs p
+   WHERE p.org_id = p_org_id AND p.scans_left > 0 AND p.refunded_at IS NULL AND p.expires_at > NOW()
+   ORDER BY p.expires_at, p.purchased_at, p.id
+   LIMIT 1
+     FOR UPDATE;
+
+  IF NOT FOUND THEN
     RETURN FALSE;
   END IF;
 
+  UPDATE scan_packs SET scans_left = scans_left - 1 WHERE id = v_pack;
   UPDATE orgs
-     SET scan_count_month = v_count + 1
+     SET pack_scans_month  = CASE WHEN pack_scans_period = p_month THEN pack_scans_month ELSE 0 END + 1,
+         pack_scans_period = p_month
    WHERE id = p_org_id;
-
   RETURN TRUE;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION try_claim_scan(UUID, TEXT, INT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION try_claim_scan(UUID, TEXT, INT) TO service_role;
 
 -- Atomically refunds one sweep slot; FOR UPDATE prevents lost updates.
 CREATE OR REPLACE FUNCTION refund_sweep(p_org_id UUID)
@@ -372,38 +403,39 @@ BEGIN
 END;
 $$;
 
--- Atomically refunds one scan slot, only within the claim's billing month (p_month)
--- so a month rollover never underflows the counter.
+-- Gives one scan back. If pack scans were used in that period, it goes back to the pack last drawn from.
 CREATE OR REPLACE FUNCTION refund_scan(p_org_id UUID, p_month TEXT)
 RETURNS VOID
-LANGUAGE plpgsql
-SECURITY DEFINER
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_count INT;
-  v_month TEXT;
+  v_org orgs%ROWTYPE;
 BEGIN
-  SELECT scan_count_month, scan_month
-    INTO v_count, v_month
-    FROM orgs
-   WHERE id = p_org_id
-     FOR UPDATE;
-
+  SELECT * INTO v_org FROM orgs WHERE id = p_org_id FOR UPDATE;
   IF NOT FOUND THEN
     RETURN;
   END IF;
 
-  IF v_month IS DISTINCT FROM p_month THEN
+  IF v_org.pack_scans_period = p_month AND v_org.pack_scans_month > 0 THEN
+    UPDATE orgs SET pack_scans_month = pack_scans_month - 1 WHERE id = p_org_id;
+    UPDATE scan_packs SET scans_left = scans_left + 1
+     WHERE id = (SELECT p.id FROM scan_packs p
+                  WHERE p.org_id = p_org_id AND p.scans_left < p.scans_bought
+                    AND p.refunded_at IS NULL AND p.expires_at > NOW()
+                  ORDER BY p.expires_at DESC, p.purchased_at DESC, p.id DESC
+                  LIMIT 1);
     RETURN;
   END IF;
 
-  IF v_count > 0 THEN
-    UPDATE orgs
-       SET scan_count_month = v_count - 1
-     WHERE id = p_org_id;
+  IF v_org.scan_month = p_month AND v_org.scan_count_month > 0 THEN
+    UPDATE orgs SET scan_count_month = scan_count_month - 1 WHERE id = p_org_id;
   END IF;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION refund_scan(UUID, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION refund_scan(UUID, TEXT) TO service_role;
 
 -- Lifetime scan totals per org for the admin dashboard. Excludes rows where nothing was
 -- analysed: quota-blocked pushes and pushes answered from an earlier scan.
@@ -425,47 +457,48 @@ $$;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS quota_alert_key   TEXT;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS quota_alert_level INT NOT NULL DEFAULT 0;
 
--- Returns the level to warn about, or no row. The lock means scans finishing together send one warning.
+-- Warnings now count pack scans too, so 100 means nothing is left. Also returns the total they count against.
 CREATE OR REPLACE FUNCTION claim_quota_alert(p_org_id UUID, p_limit INT)
-RETURNS TABLE(level INT, used INT)
+RETURNS TABLE(level INT, used INT, total INT)
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
+  v_org   orgs%ROWTYPE;
+  v_pack  INT;
   v_used  INT;
+  v_total INT;
   v_key   TEXT;
-  v_prev  TEXT;
   v_sent  INT;
   v_level INT;
 BEGIN
-  SELECT o.scan_count_month, o.scan_month || ':' || p_limit, o.quota_alert_key, o.quota_alert_level
-    INTO v_used, v_key, v_prev, v_sent
-    FROM orgs o
-   WHERE o.id = p_org_id
-     FOR UPDATE;
-
+  SELECT * INTO v_org FROM orgs o WHERE o.id = p_org_id FOR UPDATE;
   IF NOT FOUND OR p_limit <= 0 THEN
     RETURN;
   END IF;
 
+  v_pack := CASE WHEN v_org.pack_scans_period = v_org.scan_month THEN v_org.pack_scans_month ELSE 0 END;
+  v_used := v_org.scan_count_month + v_pack;
+  SELECT p_limit + v_pack + COALESCE(SUM(p.scans_left), 0) INTO v_total
+    FROM scan_packs p
+   WHERE p.org_id = p_org_id AND p.refunded_at IS NULL AND p.expires_at > NOW();
+
   v_level := CASE
-    WHEN v_used >= p_limit           THEN 100
-    WHEN v_used * 100 >= p_limit * 80 THEN 80
-    WHEN v_used * 100 >= p_limit * 50 THEN 50
+    WHEN v_used >= v_total            THEN 100
+    WHEN v_used * 100 >= v_total * 80 THEN 80
+    WHEN v_used * 100 >= v_total * 50 THEN 50
     ELSE 0
   END;
 
-  -- A new period or a changed plan limit starts the levels again.
-  IF v_prev IS DISTINCT FROM v_key THEN
-    v_sent := 0;
-  END IF;
-
+  -- A new period, a changed limit or a new pack starts the levels again.
+  v_key  := v_org.scan_month || ':' || v_total;
+  v_sent := CASE WHEN v_org.quota_alert_key IS DISTINCT FROM v_key THEN 0 ELSE v_org.quota_alert_level END;
   IF v_level <= v_sent THEN
     RETURN;
   END IF;
 
   UPDATE orgs SET quota_alert_key = v_key, quota_alert_level = v_level WHERE id = p_org_id;
-  RETURN QUERY SELECT v_level, v_used;
+  RETURN QUERY SELECT v_level, v_used, v_total;
 END;
 $$;
 
@@ -521,3 +554,46 @@ $$;
 
 REVOKE ALL ON FUNCTION grant_scans(UUID, INT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION grant_scans(UUID, INT, TEXT, TEXT, TEXT) TO service_role;
+
+-- Adds a bought pack, valid for 12 months. FALSE when this payment was already added.
+CREATE OR REPLACE FUNCTION credit_scan_pack(p_org_id UUID, p_transaction_id TEXT, p_scans INT, p_purchased_at TIMESTAMPTZ)
+RETURNS BOOLEAN
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  INSERT INTO scan_packs (org_id, transaction_id, scans_bought, scans_left, purchased_at, expires_at)
+  VALUES (p_org_id, p_transaction_id, p_scans, p_scans, p_purchased_at, p_purchased_at + INTERVAL '12 months')
+  ON CONFLICT (transaction_id) DO NOTHING;
+  RETURN FOUND;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION credit_scan_pack(UUID, TEXT, INT, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION credit_scan_pack(UUID, TEXT, INT, TIMESTAMPTZ) TO service_role;
+
+-- Ends a refunded pack. Returns the unused scans removed, or NULL when the payment wasn't an open pack.
+CREATE OR REPLACE FUNCTION refund_scan_pack(p_transaction_id TEXT)
+RETURNS INT
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_id   UUID;
+  v_left INT;
+BEGIN
+  SELECT p.id, p.scans_left INTO v_id, v_left
+    FROM scan_packs p
+   WHERE p.transaction_id = p_transaction_id AND p.refunded_at IS NULL
+     FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  UPDATE scan_packs SET scans_left = 0, refunded_at = NOW() WHERE id = v_id;
+  RETURN v_left;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION refund_scan_pack(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION refund_scan_pack(TEXT) TO service_role;

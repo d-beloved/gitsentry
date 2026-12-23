@@ -4,6 +4,12 @@ import {existingBranches, protectBranch, setupBranchProtection} from "./github";
 /** Protected without asking. Exact names only: a feature branch must never match. */
 export const USUAL_BRANCHES = ["main", "master", "dev", "develop", "staging", "production", "prod"];
 
+/** Every branch of a repo that may require our check. */
+export function branchesWithCheck(repo: {default_branch: string | null; protected_branches: ProtectedBranches | null}): string[] {
+  const extras = Object.entries(repo.protected_branches ?? {}).filter(([, v]) => v !== "off").map(([b]) => b);
+  return [...new Set([repo.default_branch ?? "main", ...extras])];
+}
+
 /** Re-read before each write, so a change made in the dashboard meanwhile is kept. */
 async function record(repoFullName: string, change: (saved: ProtectedBranches) => void): Promise<void> {
   const saved = await getProtectedBranches(repoFullName);

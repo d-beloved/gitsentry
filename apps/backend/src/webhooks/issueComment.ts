@@ -4,12 +4,13 @@ import {
   saveScan,
   getOrgByInstallationId,
   tryClaimScan,
+  packScansLeft,
   markScanQuotaClaimed,
 } from "../db/queries";
 import {parseDiffStats, fitJobDiff} from "../lib/differ";
 import {dispatchScan} from "../lib/queue";
 import {manualScanBlockReason, releaseClaimedScanSlot} from "../lib/entitlement";
-import {scanLimitFor} from "../lib/scanLimit";
+import {PLAN_SCAN_LIMITS, scanLimitFor, scansLeftAfterClaim} from "../lib/scanLimit";
 
 export async function handleIssueComment(
   payload: Record<string, unknown>,
@@ -98,7 +99,7 @@ export async function handleIssueComment(
           "",
           plan === "pro"
             ? `Contact support if you need a higher limit.`
-            : `[Upgrade to Pro](${process.env.PRODUCT_URL}/dashboard/billing) for 500 scans/month.`,
+            : `[Upgrade to Pro](${process.env.PRODUCT_URL}/dashboard/billing) for ${PLAN_SCAN_LIMITS.pro} scans/month.`,
           "",
           `_Powered by [Gitsentry.dev](${process.env.PRODUCT_URL})_`,
         ].join("\n"),
@@ -109,15 +110,8 @@ export async function handleIssueComment(
 
   void warnIfQuotaLow(org.id, scanLimit, plan);
 
-  const currentCalMonth = new Date().toISOString().slice(0, 7);
-  const scansUsed =
-    plan === "free"
-      ? (org?.scan_month === currentCalMonth ? (org?.scan_count_month ?? 0) : 0)
-      : (org?.scan_count_month ?? 0);
-  // Pre-claim snapshot, so "remaining" counts this scan as not yet used.
-  const remaining = Math.max(0, scanLimit - scansUsed);
-
-  const quotaLine = `_This scan uses 1 of your ${remaining} remaining scans this month._`;
+  const remaining = scansLeftAfterClaim(org, scanLimit, await packScansLeft(org.id));
+  const quotaLine = `_This scan uses 1 of your ${remaining + 1} remaining scans._`;
 
   const isScanCommand = normalizedBody === "/gitsentry scan";
 

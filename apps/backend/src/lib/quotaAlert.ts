@@ -7,7 +7,7 @@ export async function warnIfQuotaLow(orgId: string, scanLimit: number, plan: str
     const alert = await claimQuotaAlert(orgId, scanLimit);
     if (!alert) return;
     const target = await getQuotaAlertTarget(orgId);
-    await sendQuotaAlert(target, {...alert, limit: scanLimit, plan});
+    await sendQuotaAlert(target, {level: alert.level, used: alert.used, limit: alert.total, plan});
   } catch (err) {
     console.error("[quota-alert] failed:", (err as Error).message);
   }

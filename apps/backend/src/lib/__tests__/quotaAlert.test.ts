@@ -15,7 +15,7 @@ beforeEach(() => {
   fetchMock.mockResolvedValue({ok: true});
   global.fetch = fetchMock as unknown as typeof fetch;
   process.env.RESEND_API_KEY = "test-key";
-  (claimQuotaAlert as jest.Mock).mockResolvedValue({level: 80, used: 40});
+  (claimQuotaAlert as jest.Mock).mockResolvedValue({level: 80, used: 40, total: 50});
   (getQuotaAlertTarget as jest.Mock).mockResolvedValue({slackWebhook: SLACK, email: "owner@example.test"});
   jest.spyOn(console, "error").mockImplementation(() => undefined);
 });

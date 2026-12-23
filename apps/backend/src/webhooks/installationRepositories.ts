@@ -6,7 +6,7 @@ import {
   type InstalledRepo,
   type ProtectedBranches,
 } from "../db/queries";
-import { protectRepo } from "../lib/branchProtection";
+import { branchesWithCheck, protectRepo } from "../lib/branchProtection";
 import { removeBranchProtection } from "../lib/github";
 
 export async function handleInstallationRepositories(
@@ -71,8 +71,7 @@ export async function handleInstallationRepositories(
             default_branch: string | null;
             protected_branches: ProtectedBranches | null;
           }>).flatMap((r) => {
-            const extras = Object.entries(r.protected_branches ?? {}).filter(([, v]) => v !== "off").map(([b]) => b);
-            return [...new Set([r.default_branch ?? "main", ...extras])].map((branch) =>
+            return branchesWithCheck(r).map((branch) =>
               removeBranchProtection(r.full_name, branch, installationId).catch((err: Error) =>
                 console.error(
                   `[installation_repositories] branch protection removal failed for ${r.full_name}@${branch}:`,

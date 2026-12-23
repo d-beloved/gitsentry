@@ -12,6 +12,7 @@ jest.mock("../../db/queries", () => ({
   verifyRepoInstallation: jest.fn(),
   getRepoRow: jest.fn(),
   tryClaimScan: jest.fn(),
+  packScansLeft: jest.fn(),
   markScanQuotaClaimed: jest.fn().mockResolvedValue(undefined),
   refundScanSlot: jest.fn().mockResolvedValue(undefined),
 }));
@@ -31,6 +32,7 @@ import {
   verifyRepoInstallation,
   getRepoRow,
   tryClaimScan,
+  packScansLeft,
   refundScanSlot,
 } from "../../db/queries";
 import { dispatchScan } from "../../lib/queue";
@@ -64,6 +66,7 @@ beforeEach(() => {
   (getOrgByRepoId as jest.Mock).mockResolvedValue(STARTER);
   (getRepoRow as jest.Mock).mockResolvedValue({github_id: 555, full_name: "acme/app", org_id: "org-1", is_private: false});
   (tryClaimScan as jest.Mock).mockResolvedValue(true);
+  (packScansLeft as jest.Mock).mockResolvedValue(0);
   (getDiff as jest.Mock).mockResolvedValue(CODE_DIFF);
   (saveScan as jest.Mock).mockResolvedValue({id: "scan-1", repo_id: "repo-1"});
 });
@@ -100,6 +103,16 @@ describe("POST /api/rescan", () => {
 
     expect(tryClaimScan).toHaveBeenCalledWith("org-1", 70, "starter", month, false);
     expect(await res.json()).toMatchObject({remaining: 17});
+  });
+
+  it("adds bought scans to what's left", async () => {
+    const month = new Date().toISOString().slice(0, 7);
+    (getOrgByRepoId as jest.Mock).mockResolvedValue({
+      ...STARTER, paddle_subscription_id: null, scan_month: month, scan_count_month: 50,
+    });
+    (packScansLeft as jest.Mock).mockResolvedValue(49);
+
+    expect(await (await rescan()).json()).toMatchObject({remaining: 49});
   });
 
   it("refuses a private repo on the free plan before claiming quota", async () => {
