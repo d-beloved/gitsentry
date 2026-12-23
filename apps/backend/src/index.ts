@@ -8,6 +8,7 @@ import sweepRouter from "./api/sweep";
 import rescanRouter from "./api/rescan";
 import evalRouter from "./api/eval";
 import prCommentRouter from "./api/prComment";
+import {startPlanEnds} from "./lib/planEnds";
 import {startClaimPurge, startReaper, startRepoPurge} from "./lib/reaper";
 import {startSettleQueue} from "./lib/settle";
 import {startAiSettingsSync} from "./lib/aiSettings";
@@ -78,6 +79,7 @@ app.listen(PORT, () => {
   startReaper();
   startClaimPurge();
   startRepoPurge();
+  startPlanEnds();
   startAiSettingsSync();
   startDeliveryRecovery();
   startOpenPRCatchUp();

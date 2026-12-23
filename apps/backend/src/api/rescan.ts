@@ -8,13 +8,14 @@ import {
   verifyRepoInstallation,
   getRepoRow,
   tryClaimScan,
+  packScansLeft,
   markScanQuotaClaimed,
 } from "../db/queries";
 import {parseDiffStats, fitJobDiff} from "../lib/differ";
 import {dispatchScan} from "../lib/queue";
 import {manualScanBlockReason, releaseClaimedScanSlot} from "../lib/entitlement";
 import {asyncRoute} from "./asyncRoute";
-import {scanLimitFor} from "../lib/scanLimit";
+import {scanLimitFor, scansLeftAfterClaim} from "../lib/scanLimit";
 
 const router = express.Router();
 
@@ -76,7 +77,7 @@ router.post(
       : false;
     if (!org || !claimed) {
       res.status(402).json({
-        error: `Monthly scan limit reached on the ${plan} plan (${scanLimit}/month).`,
+        error: `You've used all ${scanLimit} scans for this month on the ${plan} plan.`,
         remaining: 0,
         upgradeUrl: `${process.env.PRODUCT_URL}/dashboard/billing`,
       });
@@ -85,14 +86,7 @@ router.post(
 
     void warnIfQuotaLow(org.id, scanLimit, plan);
 
-    // Advisory only. On free, a stale scan_month means the RPC just reset the
-    // month, so treat it as 0 used; paid scan_month is Paddle-controlled.
-    const currentCalMonth = new Date().toISOString().slice(0, 7);
-    const scansUsedBefore =
-      plan === "free"
-        ? (org?.scan_month === currentCalMonth ? (org?.scan_count_month ?? 0) : 0)
-        : (org?.scan_count_month ?? 0);
-    const remaining = Math.max(0, scanLimit - scansUsedBefore - 1);
+    const remaining = scansLeftAfterClaim(org, scanLimit, await packScansLeft(org.id));
 
     // Until a scan row owns the slot, every exit must hand it back.
     let scan: Awaited<ReturnType<typeof saveScan>> | null = null;

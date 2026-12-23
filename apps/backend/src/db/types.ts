@@ -76,6 +76,8 @@ export interface OrgWithUsage extends OrgSummary {
   // Scans given by an admin; they count only while bonus_scans_month is the current period.
   bonus_scans: number | null;
   bonus_scans_month: string | null;
+  // Set by an admin; replaces the plan's own limit while the org is on a paid plan.
+  monthly_scan_limit: number | null;
   sweep_trials_used: number;
   sweep_count_month: number | null;
   sweep_month: string | null;

@@ -126,7 +126,11 @@ export function looksLikeProse(value: string): boolean {
   const words = value.trim().split(/\s+/).map((w) => w.replace(/^[("'“‘]+|[)"'”’.,;:!?…]+$/g, ""));
   if (words.length < 3) return false;
   const plain = /^(?:[A-Za-z]?[a-z]{0,19}(?:['’-][a-z]{1,19})*|[A-Z]{2,5}|\d{1,4})$/;
-  return words.every((w) => plain.test(w)) && words.some((w) => JOINING_WORDS.has(w.toLowerCase()));
+  if (!words.every((w) => plain.test(w))) return false;
+  const joining = words.filter((w) => JOINING_WORDS.has(w.toLowerCase())).length;
+  // One "the" isn't enough, since a passphrase can hold one, unless the text also names the credential.
+  const needed = words.some((w) => /^(?:keys?|passwords?|secrets?|tokens?)$/i.test(w)) ? 1 : 2;
+  return joining >= needed && joining / words.length >= 0.25;
 }
 
 /** The whole quoted string, since the rule stops at the first quote of either kind (`the provider's key`). */

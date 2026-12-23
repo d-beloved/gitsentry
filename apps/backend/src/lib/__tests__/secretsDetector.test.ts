@@ -65,6 +65,8 @@ describe("detectSecretsInDiff", () => {
 
   it.each([
     `password: "purple walnut jumping bicycle",`,
+    `password: "the purple walnut jumping bicycle",`,
+    `password: "a purple walnut jumping over seven of my bicycle wheels",`,
     `auth_token: "Bearer q9XvLp2mZ8wRt5uKfA3b",`,
     `secret: "the key is q9XvLp2mZ8wRt5uKfA3b",`,
     `api_key: "use this provider key's q9XvLp2mZ8wRt5uKfA3b",`,

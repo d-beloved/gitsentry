@@ -10,6 +10,7 @@ jest.mock("../../db/queries", () => ({
   saveScan: jest.fn(),
   getOrgByInstallationId: jest.fn(),
   tryClaimScan: jest.fn(),
+  packScansLeft: jest.fn(),
   markScanQuotaClaimed: jest.fn().mockResolvedValue(undefined),
   refundScanSlot: jest.fn().mockResolvedValue(undefined),
 }));
@@ -24,6 +25,7 @@ import {
   saveScan,
   getOrgByInstallationId,
   tryClaimScan,
+  packScansLeft,
   markScanQuotaClaimed,
   refundScanSlot,
 } from "../../db/queries";
@@ -64,6 +66,7 @@ beforeEach(() => {
   );
   (getOrgByInstallationId as jest.Mock).mockResolvedValue(STARTER);
   (tryClaimScan as jest.Mock).mockResolvedValue(true);
+  (packScansLeft as jest.Mock).mockResolvedValue(0);
   (getDiff as jest.Mock).mockResolvedValue(CODE_DIFF);
   (saveScan as jest.Mock).mockResolvedValue({id: "scan-1", repo_id: "repo-1"});
 });

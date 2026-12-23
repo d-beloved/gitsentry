@@ -69,7 +69,7 @@ export async function getOrgByInstallationId(
 ): Promise<OrgWithUsage | null> {
   const {data} = await supabase
     .from("installations")
-    .select("org_id, orgs(id, plan, subscription_status, scan_count_month, scan_month, bonus_scans, bonus_scans_month, sweep_trials_used, sweep_count_month, sweep_month, paddle_subscription_id)")
+    .select("org_id, orgs(id, plan, subscription_status, scan_count_month, scan_month, bonus_scans, bonus_scans_month, monthly_scan_limit, sweep_trials_used, sweep_count_month, sweep_month, paddle_subscription_id)")
     .eq("github_install_id", installationId)
     .single();
   return (data?.orgs as unknown as OrgWithUsage) ?? null;
@@ -1205,7 +1205,7 @@ export async function getOrgByRepoId(
   const {data, error} = await supabase
     .from("repos")
     .select(
-      "org_id, orgs(id, plan, scan_count_month, scan_month, bonus_scans, bonus_scans_month, sweep_trials_used, sweep_count_month, sweep_month, subscription_status, paddle_subscription_id)",
+      "org_id, orgs(id, plan, scan_count_month, scan_month, bonus_scans, bonus_scans_month, monthly_scan_limit, sweep_trials_used, sweep_count_month, sweep_month, subscription_status, paddle_subscription_id)",
     )
     .eq("id", repoId)
     .single();
@@ -1663,14 +1663,79 @@ export interface QuotaAlertTarget {
   emails: string[];
 }
 
+/** Bought scans the org can still use. 0 on error: only used for the number we show. */
+export async function packScansLeft(orgId: string): Promise<number> {
+  const {data, error} = await supabase
+    .from("scan_packs")
+    .select("scans_left")
+    .eq("org_id", orgId)
+    .is("refunded_at", null)
+    .gt("expires_at", new Date().toISOString())
+    .gt("scans_left", 0);
+  if (error) {
+    console.error("[db] packScansLeft failed:", error.message);
+    return 0;
+  }
+  return ((data ?? []) as {scans_left: number}[]).reduce((sum, p) => sum + p.scans_left, 0);
+}
+
+export interface EndedPlanOrg {
+  id: string;
+  login: string;
+  plan: string;
+  plan_ends_at: string;
+}
+
+/** Orgs whose given plan has reached its end date. Never one that Paddle bills. */
+export async function getEndedPlanOrgs(): Promise<EndedPlanOrg[]> {
+  const {data, error} = await supabase
+    .from("orgs")
+    .select("id, login, plan, plan_ends_at")
+    .lte("plan_ends_at", new Date().toISOString())
+    .is("paddle_subscription_id", null);
+  if (error) throw new Error(`getEndedPlanOrgs: ${error.message}`);
+  return (data ?? []) as EndedPlanOrg[];
+}
+
+/** Back to Free, unless the org subscribed or got a new end date since it was read. */
+export async function endGivenPlan(org: EndedPlanOrg): Promise<boolean> {
+  const {data, error} = await supabase
+    .from("orgs")
+    .update({plan: "free", subscription_status: "inactive", plan_ends_at: null, monthly_scan_limit: null})
+    .eq("id", org.id)
+    .eq("plan_ends_at", org.plan_ends_at)
+    .is("paddle_subscription_id", null)
+    .select("id");
+  if (error) throw new Error(`endGivenPlan: ${error.message}`);
+  return (data ?? []).length > 0;
+}
+
+export interface ProtectedRepoRow {
+  full_name: string;
+  installation_id: number;
+  default_branch: string | null;
+  protected_branches: ProtectedBranches | null;
+}
+
+export async function getProtectedRepos(orgId: string): Promise<ProtectedRepoRow[]> {
+  const {data, error} = await supabase
+    .from("repos")
+    .select("full_name, installation_id, default_branch, protected_branches")
+    .eq("org_id", orgId)
+    .is("removed_at", null)
+    .not("installation_id", "is", null);
+  if (error) throw new Error(`getProtectedRepos: ${error.message}`);
+  return (data ?? []) as ProtectedRepoRow[];
+}
+
 /** The warning level newly reached, or null. Marks it as sent, so each level goes out once per period. */
 export async function claimQuotaAlert(
   orgId: string,
   scanLimit: number,
-): Promise<{level: number; used: number} | null> {
+): Promise<{level: number; used: number; total: number} | null> {
   const {data, error} = await supabase.rpc("claim_quota_alert", {p_org_id: orgId, p_limit: scanLimit});
   if (error) throw new Error(`claim_quota_alert: ${error.message}`);
-  return (data as {level: number; used: number}[] | null)?.[0] ?? null;
+  return (data as {level: number; used: number; total: number}[] | null)?.[0] ?? null;
 }
 
 /** The org's Slack webhook, if set, plus the alert email and every owner's inbox. */
