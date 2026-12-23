@@ -54,6 +54,28 @@ describe("detectSecretsInDiff", () => {
     expect(results[0].finding.severity).toBe("high");
   });
 
+  it.each([
+    `RESEND_API_KEY: "the email provider's key",`,
+    `NEWS_UNSUBSCRIBE_SECRET: "a random secret that makes unsubscribe links safe",`,
+    `password: "Your password must be at least 12 characters.",`,
+    `apiKey: 'Paste the API key from your account page',`,
+  ])("does not report help text: %s", (line) => {
+    expect(detectSecretsInDiff(diffWithLine(line))).toHaveLength(0);
+  });
+
+  it.each([
+    `password: "purple walnut jumping bicycle",`,
+    `password: "the purple walnut jumping bicycle",`,
+    `password: "a purple walnut jumping over seven of my bicycle wheels",`,
+    `auth_token: "Bearer q9XvLp2mZ8wRt5uKfA3b",`,
+    `secret: "the key is q9XvLp2mZ8wRt5uKfA3b",`,
+    `api_key: "use this provider key's q9XvLp2mZ8wRt5uKfA3b",`,
+    `password: "Server=db.internal;User Id=app;Password=q9XvLp2mZ8wR",`,
+    `secret: "the key is qwkzjhgfdmnbvcxzlkjhtrew",`,
+  ])("still reports a secret inside a value with spaces: %s", (line) => {
+    expect(detectSecretsInDiff(diffWithLine(line))).toHaveLength(1);
+  });
+
   it("redacts the secret in snippet and evidence", () => {
     const results = detectSecretsInDiff(
       diffWithLine('const stripe = "sk_live_a1B2c3D4e5F6g7H8";'),

@@ -116,6 +116,29 @@ function looksLikePlaceholder(value: string): boolean {
   return PLACEHOLDER_HINTS.some((h) => v.includes(h));
 }
 
+// A passphrase is plain words too, so prose must also use one of these joining words.
+const JOINING_WORDS = new Set(
+  "the a an of to for from in on at with by and or that this your our is are be was were it its as if when not must can will should".split(" "),
+);
+
+/** True for ordinary sentences such as help text. Any token that isn't a plain word makes it false. */
+export function looksLikeProse(value: string): boolean {
+  const words = value.trim().split(/\s+/).map((w) => w.replace(/^[("'“‘]+|[)"'”’.,;:!?…]+$/g, ""));
+  if (words.length < 3) return false;
+  const plain = /^(?:[A-Za-z]?[a-z]{0,19}(?:['’-][a-z]{1,19})*|[A-Z]{2,5}|\d{1,4})$/;
+  if (!words.every((w) => plain.test(w))) return false;
+  const joining = words.filter((w) => JOINING_WORDS.has(w.toLowerCase())).length;
+  // One "the" isn't enough, since a passphrase can hold one, unless the text also names the credential.
+  const needed = words.some((w) => /^(?:keys?|passwords?|secrets?|tokens?)$/i.test(w)) ? 1 : 2;
+  return joining >= needed && joining / words.length >= 0.25;
+}
+
+/** The whole quoted string, since the rule stops at the first quote of either kind (`the provider's key`). */
+function wholeString(line: string, valueStart: number): string {
+  const end = line.indexOf(line[valueStart - 1], valueStart);
+  return end === -1 ? line.slice(valueStart) : line.slice(valueStart, end);
+}
+
 /** Shannon entropy in bits per character. Real keys sit well above 3.5. */
 export function shannonEntropy(s: string): number {
   if (!s.length) return 0;
@@ -191,7 +214,12 @@ export function detectSecretsInDiff(diffText: string | null | undefined): Detect
         const generic = line.match(GENERIC_ASSIGNMENT);
         if (generic) {
           const value = generic[1];
-          if (!looksLikePlaceholder(value) && shannonEntropy(value) >= 3.5) {
+          const valueStart = generic.index! + generic[0].length - value.length - 1;
+          const isSecret =
+            !looksLikePlaceholder(value) &&
+            shannonEntropy(value) >= 3.5 &&
+            !looksLikeProse(wholeString(line, valueStart));
+          if (isSecret) {
             results.push(
               buildDetection(filePath, ln, line, value, "High-entropy credential assignment", "high"),
             );
