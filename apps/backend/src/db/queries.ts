@@ -1673,7 +1673,7 @@ export async function claimQuotaAlert(
   return (data as {level: number; used: number}[] | null)?.[0] ?? null;
 }
 
-/** The org's alert settings, or the owner's email when none are set. */
+/** The org's Slack webhook, if set, and always an inbox: the alert email, else the owner's. */
 export async function getQuotaAlertTarget(orgId: string): Promise<QuotaAlertTarget> {
   const {data: org} = await supabase
     .from("orgs")
@@ -1681,9 +1681,11 @@ export async function getQuotaAlertTarget(orgId: string): Promise<QuotaAlertTarg
     .eq("id", orgId)
     .single();
   const slackWebhook = (org?.alert_slack_webhook as string | null) || null;
-  const email = (org?.alert_email as string | null) || null;
-  if (slackWebhook || email) return {slackWebhook, email};
+  const email = (org?.alert_email as string | null) || (await getOwnerEmail(orgId));
+  return {slackWebhook, email};
+}
 
+async function getOwnerEmail(orgId: string): Promise<string | null> {
   const {data: owners} = await supabase
     .from("users")
     .select("email")
@@ -1691,5 +1693,21 @@ export async function getQuotaAlertTarget(orgId: string): Promise<QuotaAlertTarg
     .eq("role", "owner")
     .not("email", "is", null)
     .limit(1);
-  return {slackWebhook: null, email: (owners?.[0]?.email as string | undefined) ?? null};
+  if (owners?.[0]?.email) return owners[0].email as string;
+
+  // users.org_id is the personal account, so a GitHub organization's owners are in org_members.
+  const {data: members} = await supabase
+    .from("org_members")
+    .select("github_id")
+    .eq("org_id", orgId)
+    .eq("role", "owner");
+  if (!members?.length) return null;
+  const {data: users} = await supabase
+    .from("users")
+    .select("email")
+    .in("github_id", members.map((m) => m.github_id as number))
+    .not("email", "is", null)
+    .order("created_at", {ascending: true})
+    .limit(1);
+  return (users?.[0]?.email as string | undefined) ?? null;
 }
