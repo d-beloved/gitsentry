@@ -9,25 +9,25 @@ const COMPED = {...PAID, paddle_subscription_id: null, scan_month: "2026-08", bo
 
 describe("scanLimitFor", () => {
   it("adds given scans to the plan limit", () => {
-    expect(scanLimitFor(PAID, NOW)).toBe(540);
-    expect(scanLimitFor(COMPED, NOW)).toBe(540);
+    expect(scanLimitFor(PAID, NOW)).toBe(340);
+    expect(scanLimitFor(COMPED, NOW)).toBe(340);
     expect(scanLimitFor({...COMPED, plan: "free"}, NOW)).toBe(50);
   });
 
   it("drops given scans once the billing month resets", () => {
-    expect(scanLimitFor({...PAID, scan_month: "2026-08"}, NOW)).toBe(500);
-    expect(scanLimitFor({...COMPED, scan_month: "2026-07", bonus_scans_month: "2026-07"}, NOW)).toBe(500);
+    expect(scanLimitFor({...PAID, scan_month: "2026-08"}, NOW)).toBe(300);
+    expect(scanLimitFor({...COMPED, scan_month: "2026-07", bonus_scans_month: "2026-07"}, NOW)).toBe(300);
   });
 
   it("counts scans given before the first scan of the month", () => {
-    expect(scanLimitFor({...COMPED, scan_month: "2026-07"}, NOW)).toBe(540);
-    expect(scanLimitFor({...COMPED, scan_month: null}, NOW)).toBe(540);
+    expect(scanLimitFor({...COMPED, scan_month: "2026-07"}, NOW)).toBe(340);
+    expect(scanLimitFor({...COMPED, scan_month: null}, NOW)).toBe(340);
   });
 
   it("falls back to the plan limit", () => {
     expect(scanLimitFor(null, NOW)).toBe(10);
-    expect(scanLimitFor({...PAID, bonus_scans: null, bonus_scans_month: null}, NOW)).toBe(500);
-    expect(scanLimitFor({...PAID, bonus_scans: -5}, NOW)).toBe(500);
+    expect(scanLimitFor({...PAID, bonus_scans: null, bonus_scans_month: null}, NOW)).toBe(300);
+    expect(scanLimitFor({...PAID, bonus_scans: -5}, NOW)).toBe(300);
     expect(scanLimitFor({...PAID, plan: "mystery" as never, bonus_scans: 0}, NOW)).toBe(10);
   });
 });

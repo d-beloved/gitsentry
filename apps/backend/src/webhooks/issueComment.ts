@@ -98,8 +98,8 @@ export async function handleIssueComment(
           `@${sender} — re-scan not started. You've reached your monthly scan limit (${scanLimit}/month) on the **${plan}** plan.`,
           "",
           plan === "pro"
-            ? `Contact support if you need a higher limit.`
-            : `[Upgrade to Pro](${process.env.PRODUCT_URL}/dashboard/billing) for ${PLAN_SCAN_LIMITS.pro} scans/month.`,
+            ? `[Buy extra scans](${process.env.PRODUCT_URL}/dashboard/billing) to keep going this month.`
+            : `[Buy extra scans or upgrade to Pro](${process.env.PRODUCT_URL}/dashboard/billing) for ${PLAN_SCAN_LIMITS.pro} scans/month.`,
           "",
           `_Powered by [Gitsentry.dev](${process.env.PRODUCT_URL})_`,
         ].join("\n"),
