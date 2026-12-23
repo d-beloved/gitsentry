@@ -1,6 +1,6 @@
 # Gitsentry.dev
 
-> AI-powered security scanner for pull requests. Catches vulnerabilities introduced by AI coding tools (Cursor, Copilot, Claude Code) before they reach production.
+> AI-powered security scanner for pull requests. Catches vulnerabilities introduced by AI coding tools (Grok Build, Copilot, Claude Code) before they reach production.
 
 **[MIT License](LICENSE)** · **[Install on GitHub →](https://github.com/apps/gitsentry-dev)**
 
@@ -18,7 +18,7 @@ PR opened / updated
   → project classification + repo security context
   → diff scan
   → deterministic secret rules merged in
-  → verification pass drops findings it cannot prove
+  → verification pass drops false alarms
   → PR comment (plus a check run on Pro)
 ```
 
