@@ -1,4 +1,6 @@
 import { supabase } from "../db/client";
+import { EMAIL_BUTTON, emailHeader } from "./emailBrand";
+import { escapeHtml, escapeSlack, slackCode } from "./escape";
 import { sortBySeverity, countBySeverity } from "./scorer";
 import {
   SEVERITY_EMOJI,
@@ -35,11 +37,11 @@ async function postToSlack(
     .filter((s) => counts[s] > 0)
     .map((s) => `${counts[s]} ${s}`);
 
-  const header = `🔐 *Gitsentry.dev — ${issues.length} issue${issues.length !== 1 ? "s" : ""} in \`${repoFullName}\`*`;
+  const header = `🔐 *Gitsentry.dev — ${issues.length} issue${issues.length !== 1 ? "s" : ""} in ${slackCode(repoFullName)}*`;
   const meta =
     triggerType === "push_main"
       ? ":warning: *Direct push to main*"
-      : `Branch: \`${branch}\``;
+      : `Branch: ${slackCode(branch)}`;
 
   const blocks: unknown[] = [
     {
@@ -55,10 +57,10 @@ async function postToSlack(
       text: {
         type: "mrkdwn",
         text: [
-          `${SEVERITY_EMOJI[issue.severity] || "⚪"} *${issue.severity.toUpperCase()} — ${issue.category}*`,
-          `\`${issue.file_path}${issue.line_number ? `:${issue.line_number}` : ""}\``,
-          issue.description,
-          issue.fix_suggestion ? `_Fix: ${issue.fix_suggestion}_` : "",
+          `${SEVERITY_EMOJI[issue.severity] || "⚪"} *${issue.severity.toUpperCase()} — ${escapeSlack(issue.category)}*`,
+          slackCode(`${issue.file_path}${issue.line_number ? `:${issue.line_number}` : ""}`),
+          escapeSlack(issue.description),
+          issue.fix_suggestion ? `_Fix: ${escapeSlack(issue.fix_suggestion)}_` : "",
           issue.id
             ? `<${PRODUCT_URL}/dashboard/findings/${issue.id}|View finding>`
             : "",
@@ -129,20 +131,20 @@ async function sendAlertEmail(
   const triggerLine =
     triggerType === "push_main"
       ? `⚠️ <strong>Direct push to main</strong>`
-      : `Branch: <code style="background:#1a1a1a;padding:2px 6px;border-radius:4px">${branch}</code>`;
+      : `Branch: <code style="background:#1a1a1a;padding:2px 6px;border-radius:4px">${escapeHtml(branch)}</code>`;
 
   const rows = sorted
     .map(
       (issue) => `
       <tr>
-        <td style="padding:10px 12px;border-bottom:1px solid #1f1f1f;white-space:nowrap">
+        <td style="padding:10px 12px;border-bottom:1px solid #1f1f1f;white-space:nowrap;color:#fff">
           ${SEVERITY_EMOJI[issue.severity as Severity] || ""} <strong>${issue.severity.toUpperCase()}</strong>
         </td>
         <td style="padding:10px 12px;border-bottom:1px solid #1f1f1f;font-family:monospace;font-size:12px;color:#aaa">
-          ${issue.file_path}${issue.line_number ? `:${issue.line_number}` : ""}
+          ${escapeHtml(issue.file_path)}${issue.line_number ? `:${issue.line_number}` : ""}
         </td>
         <td style="padding:10px 12px;border-bottom:1px solid #1f1f1f;color:#ccc;font-size:13px">
-          ${issue.description}
+          ${escapeHtml(issue.description)}
         </td>
         <td style="padding:10px 12px;border-bottom:1px solid #1f1f1f;white-space:nowrap">
           ${
@@ -162,11 +164,11 @@ async function sendAlertEmail(
 <html>
 <body style="margin:0;padding:0;background:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">
   <div style="max-width:680px;margin:40px auto;background:#0d0d0d;border:1px solid #1f1f1f;border-radius:12px;overflow:hidden">
+    ${emailHeader(PRODUCT_URL, "Security alert")}
     <div style="padding:24px 28px;border-bottom:1px solid #1f1f1f">
-      <p style="margin:0;color:#888;font-size:13px">Gitsentry.dev Security Alert</p>
-      <h2 style="margin:8px 0 0;color:#fff;font-size:18px">
+      <h2 style="margin:0;color:#fff;font-size:18px">
         ${issues.length} security issue${issues.length !== 1 ? "s" : ""} found in
-        <code style="font-size:16px;color:#4ade80">${repoFullName}</code>
+        <code style="font-size:16px;color:#4ade80">${escapeHtml(repoFullName)}</code>
       </h2>
       <p style="margin:8px 0 0;color:#666;font-size:13px">${triggerLine}</p>
     </div>
@@ -185,7 +187,7 @@ async function sendAlertEmail(
     </div>
     <div style="padding:24px 28px;border-top:1px solid #1f1f1f">
       <a href="${PRODUCT_URL}/dashboard"
-         style="display:inline-block;background:#fff;color:#000;padding:10px 24px;border-radius:6px;text-decoration:none;font-weight:600;font-size:14px">
+         style="${EMAIL_BUTTON}">
         View in dashboard →
       </a>
     </div>
@@ -325,7 +327,7 @@ async function postFailureToSlack(
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `⚠️ *Gitsentry.dev — scan failed in \`${p.repoFullName}\`*\n${detail[0].toUpperCase()}${detail.slice(1)}. ${creditLine}`,
+        text: `⚠️ *Gitsentry.dev — scan failed in ${slackCode(p.repoFullName)}*\n${detail[0].toUpperCase()}${detail.slice(1)}. ${creditLine}`,
       },
     },
     {
@@ -343,7 +345,7 @@ async function postFailureToSlack(
     redirect: "error",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
-    body: JSON.stringify({ text: `Gitsentry.dev — scan failed in ${p.repoFullName}`, blocks }),
+    body: JSON.stringify({ text: `Gitsentry.dev — scan failed in ${escapeSlack(p.repoFullName)}`, blocks }),
   });
   if (!res.ok) throw new Error(`Slack webhook returned HTTP ${res.status}`);
 }
@@ -367,10 +369,10 @@ async function sendFailureEmail(
 <html>
 <body style="margin:0;padding:0;background:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">
   <div style="max-width:680px;margin:40px auto;background:#0d0d0d;border:1px solid #1f1f1f;border-radius:12px;overflow:hidden">
+    ${emailHeader(PRODUCT_URL)}
     <div style="padding:24px 28px;border-bottom:1px solid #1f1f1f">
-      <p style="margin:0;color:#888;font-size:13px">Gitsentry.dev</p>
-      <h2 style="margin:8px 0 0;color:#fff;font-size:18px">
-        A scan failed in <code style="font-size:16px;color:#f59e0b">${p.repoFullName}</code>
+      <h2 style="margin:0;color:#fff;font-size:18px">
+        A scan failed in <code style="font-size:16px;color:#f59e0b">${escapeHtml(p.repoFullName)}</code>
       </h2>
     </div>
     <div style="padding:20px 28px;color:#ccc;font-size:14px;line-height:1.6">
@@ -379,7 +381,7 @@ async function sendFailureEmail(
     </div>
     <div style="padding:20px 28px;border-top:1px solid #1f1f1f">
       <a href="${PRODUCT_URL}/dashboard"
-         style="display:inline-block;background:#fff;color:#000;padding:10px 24px;border-radius:6px;text-decoration:none;font-weight:600;font-size:14px">
+         style="${EMAIL_BUTTON}">
         Retry in dashboard
       </a>
     </div>
@@ -509,16 +511,16 @@ async function sendQuotaEmails(recipients: string[], title: string, detail: stri
 <html>
 <body style="margin:0;padding:0;background:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">
   <div style="max-width:680px;margin:40px auto;background:#0d0d0d;border:1px solid #1f1f1f;border-radius:12px;overflow:hidden">
+    ${emailHeader(PRODUCT_URL)}
     <div style="padding:24px 28px;border-bottom:1px solid #1f1f1f">
-      <p style="margin:0;color:#888;font-size:13px">Gitsentry.dev</p>
-      <h2 style="margin:8px 0 0;color:#fff;font-size:18px">${title}</h2>
+      <h2 style="margin:0;color:#fff;font-size:18px">${title}</h2>
     </div>
     <div style="padding:20px 28px;color:#ccc;font-size:14px;line-height:1.6">
       <p style="margin:0">${detail}</p>
     </div>
     <div style="padding:20px 28px;border-top:1px solid #1f1f1f">
       <a href="${link}"
-         style="display:inline-block;background:#fff;color:#000;padding:10px 24px;border-radius:6px;text-decoration:none;font-weight:600;font-size:14px">
+         style="${EMAIL_BUTTON}">
         See usage by repo and pull request
       </a>
     </div>
