@@ -143,7 +143,9 @@ router.post(
       }
 
       const settings = await getScanSettings({id: repoId});
-      const {kept: diff, ignored} = splitIgnored(fullDiff ?? "", (path) => isIgnoredPath(settings, path));
+      const {kept: diff, ignored, ignoredPaths} = splitIgnored(fullDiff ?? "", (path) =>
+        isIgnoredPath(settings, path),
+      );
       const ignoredSecrets = findSecrets(ignored);
       const hasCode = diff.length >= 10 && hasScannableContent(diff);
       if (!hasCode && !ignoredSecrets.length) {
@@ -229,6 +231,7 @@ router.post(
         scanId: scan.id,
         branch,
         coverage,
+        ignoredFiles: ignoredPaths.length,
         findings,
         summary,
         scan_mode,

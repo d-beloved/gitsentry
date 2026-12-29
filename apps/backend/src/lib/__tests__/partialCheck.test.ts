@@ -24,13 +24,13 @@ describe("postCheckRun on a partly read PR", () => {
   it("is neutral, not green, when the files read were clean", async () => {
     await postCheckRun("acme/app", "sha", [], [], 1, partial);
     expect(posted().conclusion).toBe("neutral");
-    expect(posted().output.title).toContain("Partial scan");
+    expect(posted().output.title).toContain("Large PR, partly scanned");
   });
 
   it("stays red with issues, and says the scan was partial", async () => {
     await postCheckRun("acme/app", "sha", [finding], [], 1, partial);
     expect(posted().conclusion).toBe("failure");
-    expect(posted().output.summary).toContain("Partial scan");
+    expect(posted().output.summary).toContain("Large PR, partly scanned");
   });
 
   it("is green when everything was read", async () => {
@@ -65,8 +65,51 @@ describe("postCheckRun when only critical and high block", () => {
 
 it("never calls a partly read PR clean in the comment", () => {
   const body = formatReviewBody([], [], "", "scan-abc12345", false, partial);
-  expect(body).toContain("Partial scan");
+  expect(body).toContain("Large PR, partly scanned");
   expect(body).not.toContain("✅");
+});
+
+const comment = (coverage: object) =>
+  formatReviewBody([], [], "", "scan-abc12345", false, {...partial, ...coverage});
+
+it("counts code that didn't fit apart from docs left out by rule", () => {
+  const body = comment({unreadPaths: ["docs/a.md", "docs/b.md", "src/Card.tsx", "src/auth.ts"]});
+  expect(body).toContain("so 2 code or config files didn't fit and were not fully read: `src/auth.ts`, `src/Card.tsx`.");
+  expect(body).toContain("Another 2 document, style or image files were left out to make room for code.");
+  expect(body).not.toContain("docs/a.md");
+});
+
+it("stays neutral when only docs were left out", async () => {
+  const onlyDocs = {...partial, unreadPaths: ["README.md"]};
+  expect(comment(onlyDocs)).toContain("so 1 document, style or image file was left out");
+  expect(comment(onlyDocs)).not.toContain("partly scanned");
+  expect(comment(onlyDocs)).not.toContain("✅");
+  await postCheckRun("acme/app", "sha", [], [], 1, onlyDocs);
+  expect(posted().conclusion).toBe("neutral");
+});
+
+describe("files skipped by the repo's ignore rules", () => {
+  it("are given their own reason, apart from files that didn't fit", () => {
+    const body = comment({ignored: {count: 45}});
+    expect(body).toContain("**Ignore rules** — 45 changed files were skipped because they match this repo's ignore rules.");
+    expect(body).toContain("so 1 code or config file didn't fit");
+  });
+
+  it("don't make a scan partial, in the comment or the check", async () => {
+    const coverage = {filesTotal: 3, filesScanned: 3, truncated: false, unreadPaths: [], ignored: {count: 1, latestPushOnly: true}};
+    const body = comment(coverage);
+    expect(body).toContain("1 changed file in the latest push was skipped because it matches");
+    expect(body).not.toContain("Large PR");
+    expect(body).toContain("✅");
+    await postCheckRun("acme/app", "sha", [], [], 1, coverage);
+    expect(posted().conclusion).toBe("success");
+    expect(posted().output.summary).toContain("**Ignore rules:** 1 changed file");
+  });
+
+  it("states the rules without a count when the PR was not re-read", () => {
+    expect(comment({unreadPaths: [], truncated: false, ignored: {count: null}}))
+      .toContain("Files that match this repo's ignore rules are skipped.");
+  });
 });
 
 it("compares branches when GitHub refuses the PR diff as too large", async () => {

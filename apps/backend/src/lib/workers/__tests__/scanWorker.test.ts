@@ -747,6 +747,21 @@ describe("processScanJob — ignored paths", () => {
     expect(status()[3]).toBe("complete");
   });
 
+  it("tells the PR how many files the ignore rules skipped", async () => {
+    await processScanJob({...baseJob, diff: CODE + DOCS});
+    expect((postCheckRun as jest.Mock).mock.calls[0][5]).toMatchObject({
+      unreadPaths: [], ignored: {count: 1, latestPushOnly: false},
+    });
+  });
+
+  it("stops listing a file as unread once the team ignores it", async () => {
+    (getUnreadPaths as jest.Mock).mockResolvedValueOnce(["docs/big.md", "src/big.ts"]);
+    await processScanJob({...baseJob, diff: CODE, incremental: true} as ScanJobData);
+    expect((postCheckRun as jest.Mock).mock.calls[0][5]).toMatchObject({
+      unreadPaths: ["src/big.ts"], ignored: {count: null},
+    });
+  });
+
   it("still reports a secret leaked in an ignored file", async () => {
     await processScanJob({...baseJob, diff: CODE + LEAK});
 

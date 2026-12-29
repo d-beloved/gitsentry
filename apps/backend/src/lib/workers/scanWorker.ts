@@ -44,7 +44,7 @@ import {
   saveUnreadPaths,
 } from "../../db/queries";
 import { notifyIfNeeded, notifyScanFailure } from "../notifier";
-import { prCoverage, trackedElsewhere } from "../prComment";
+import { ignoredNote, prCoverage, stillUnread, trackedElsewhere } from "../prComment";
 import { isLapsedSubscription, releaseClaimedScanSlot } from "../entitlement";
 import {protectRepo} from "../branchProtection";
 import {scanLimitFor} from "../scanLimit";
@@ -106,7 +106,7 @@ async function answerFromEarlierScans(
     return false;
   }
 
-  const unread = incremental ? await getUnreadPaths(repoId, prNumber, scanId) : [];
+  const unread = incremental ? stillUnread(settings, await getUnreadPaths(repoId, prNumber, scanId)) : [];
   if (unread.length) await saveUnread(scanId, unread);
   const recorded = await updateScanStatus(scanId, inherited, 0, "skipped", {
     failureReason: "already_scanned",
@@ -114,7 +114,7 @@ async function answerFromEarlierScans(
   if (!recorded) return true;
   console.log(`[worker] Scan ${scanId} skipped: every change already scanned`);
 
-  const coverage = prCoverage(unread);
+  const coverage = prCoverage(unread, undefined, ignoredNote(settings, ignoredPaths.length, !!incremental));
   if (commitSha && isPro) {
     await postCheckRun(
       repoFullName, commitSha, inherited, priorOpen, installationId, coverage, settings.blockOn,
@@ -160,7 +160,8 @@ async function answerIgnoredOnly(
     prNumber != null ? withoutIgnored(settings, await getOpenPRFindings(repoId, prNumber, scanId)) : [];
   if (priorOpen.some((f) => ignoredPaths.includes(f.file_path))) return false;
 
-  const before = prNumber != null && incremental ? await getUnreadPaths(repoId, prNumber, scanId) : [];
+  const before =
+    prNumber != null && incremental ? stillUnread(settings, await getUnreadPaths(repoId, prNumber, scanId)) : [];
   const unread = [...new Set([...before, ...(omittedPaths ?? [])])];
   if (unread.length) await saveUnread(scanId, unread);
   const recorded = await updateScanStatus(scanId, [], 0, "skipped", {failureReason: "ignored_paths"});
@@ -168,8 +169,9 @@ async function answerIgnoredOnly(
   console.log(`[worker] Scan ${scanId} skipped: only ignored files changed`);
 
   if (prNumber != null && commitSha && hasRequiredCheck(org) && (priorOpen.length || unread.length)) {
+    const coverage = prCoverage(unread, undefined, ignoredNote(settings, ignoredPaths.length, !!incremental));
     await postCheckRun(
-      repoFullName, commitSha, [], priorOpen, installationId, prCoverage(unread), settings.blockOn,
+      repoFullName, commitSha, [], priorOpen, installationId, coverage, settings.blockOn,
     ).catch((err: Error) => console.error("[worker] check run failed:", err.message));
   } else {
     releaseCheck({prNumber, commitSha}, repoFullName, installationId, org, "ignored_paths");
@@ -388,11 +390,13 @@ export async function processScanJob(
         : Promise.resolve([] as Finding[]),
       // One hunk of a file doesn't make up for the rest of it, so only a full diff clears these.
       prNumber != null && data.incremental
-        ? getUnreadPaths(repoId, prNumber, scanId)
+        ? getUnreadPaths(repoId, prNumber, scanId).then((paths) => stillUnread(settings, paths))
         : Promise.resolve([] as string[]),
     ]);
     const unread = [...new Set([...unreadBefore, ...unreadNow])];
-    const coverage = prCoverage(unread, result.coverage);
+    const coverage = prCoverage(
+      unread, result.coverage, ignoredNote(settings, split.ignoredPaths.length, !!data.incremental),
+    );
 
     // Secrets are still pattern-matched in unread files, whose open findings carry over below:
     // don't list those again.

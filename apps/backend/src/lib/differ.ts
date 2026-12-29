@@ -2,6 +2,7 @@ import {createHash} from "crypto";
 import parseDiff from "parse-diff";
 import { MAX_DIFF_BYTES, MAX_JOB_DIFF_BYTES } from "../../../../packages/scanner-contract/constants";
 import type { ScanCoverage } from "../../../../packages/scanner-contract/types";
+import { isLowRisk, readingRank } from "./fileRisk";
 
 const SKIP_FILE_PATTERNS = [
   /package-lock\.json$/,
@@ -14,14 +15,6 @@ const SKIP_FILE_PATTERNS = [
   /\.min\.(js|css)$/,
   /\.(js|css)\.map$/,
   /\.snap$/,
-];
-
-// Degraded first under budget pressure. Config (json/yaml/env) is deliberately
-// excluded: config files are a prime home for secrets.
-const LOW_RISK_FILE_PATTERNS = [
-  /\.(md|mdx|txt|rst|adoc)$/i,
-  /\.(css|scss|less|styl)$/i,
-  /\.(svg|png|jpe?g|gif|ico|webp|woff2?)$/i,
 ];
 
 export interface DiffStats {
@@ -78,7 +71,7 @@ export interface JobDiff {
   omittedPaths: string[];
 }
 
-/** Keeps whole files up to the cap, giving up lock files and docs before code. */
+/** Keeps whole files up to the cap, riskiest first. Lock files go before anything else. */
 export function fitJobDiff(diffText: string, maxBytes: number = MAX_JOB_DIFF_BYTES): JobDiff {
   if (diffText.length <= maxBytes) return { diff: diffText, omittedPaths: [] };
 
@@ -94,14 +87,14 @@ export function fitJobDiff(diffText: string, maxBytes: number = MAX_JOB_DIFF_BYT
       }
       const path = file ? pathOf(file) : "unknown";
       const scannable = file ? isScannable(file) : true;
-      const priority = !scannable ? 2 : isLowRisk(path) ? 1 : 0;
+      const priority = scannable ? readingRank(path) : Infinity;
       return { text, index, path, scannable, priority };
     });
 
   const kept = new Set<number>();
   const omittedPaths: string[] = [];
   let used = 0;
-  for (const f of [...files].sort((a, b) => a.priority - b.priority || a.index - b.index)) {
+  for (const f of [...files].sort((a, b) => (a.priority === b.priority ? a.index - b.index : a.priority - b.priority))) {
     if (used + f.text.length <= maxBytes) {
       kept.add(f.index);
       used += f.text.length;
@@ -185,10 +178,6 @@ interface FileBlock {
   full: string;
   /** Added + removed lines only, no context. */
   compact: string;
-}
-
-function isLowRisk(path: string): boolean {
-  return LOW_RISK_FILE_PATTERNS.some((p) => p.test(path));
 }
 
 function buildFileBlocks(diffText: string): FileBlock[] {
@@ -311,8 +300,10 @@ export function extractScannerInput(
   rendered = codeBlocks.map((b) => b.compact);
   if (codeBlocks.length && fits(rendered)) return finish(rendered, codeBlocks, true);
 
-  // 5. Include every compact file that still fits, so one huge file cannot crowd out the rest.
-  const candidates = codeBlocks.length ? codeBlocks : blocks;
+  // 5. Riskiest files first, skipping any that don't fit so one huge file cannot crowd out the rest.
+  const candidates = [...(codeBlocks.length ? codeBlocks : blocks)].sort(
+    (a, b) => readingRank(a.path) - readingRank(b.path),
+  );
   const included: FileBlock[] = [];
   let used = 0;
   for (const block of candidates) {

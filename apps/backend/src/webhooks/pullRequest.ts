@@ -6,7 +6,7 @@ import { isDependencyBot, isReleaseAutomationPR } from "../lib/botDetection";
 import { dispatchScan } from "../lib/queue";
 import { deferScan, settleSeconds } from "../lib/settle";
 import { isLapsedSubscription } from "../lib/entitlement";
-import { prCoverage } from "../lib/prComment";
+import { ignoredNote, prCoverage, stillUnread } from "../lib/prComment";
 import { matchesSkipLabel, skipRuleFor, withoutIgnored } from "../lib/repoSettings";
 
 // Starter: skip a synchronize re-scan below this many added lines if the last scan was clean.
@@ -352,15 +352,17 @@ export async function postStoredResult(
   onlyIfOpen = false,
 ): Promise<boolean> {
   const {fullName, headSha, installationId, repoId, prNumber} = target;
-  const [found, unread, settings] = await Promise.all([
+  const [found, savedUnread, settings] = await Promise.all([
     getOpenPRFindings(repoId, prNumber),
     getUnreadPaths(repoId, prNumber),
     getScanSettings({id: repoId}),
   ]);
   const open = withoutIgnored(settings, found);
+  const unread = stillUnread(settings, savedUnread);
   if (onlyIfOpen && !open.length && !unread.length) return false;
 
-  await postCheckRun(fullName, headSha, [], open, installationId, prCoverage(unread), settings.blockOn);
+  const coverage = prCoverage(unread, undefined, ignoredNote(settings));
+  await postCheckRun(fullName, headSha, [], open, installationId, coverage, settings.blockOn);
   return true;
 }
 

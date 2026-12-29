@@ -81,6 +81,8 @@ export interface ScanCoverage {
   truncated: boolean;
   /** Changed files no scan of this PR has read in full, including ones left from earlier pushes. */
   unreadPaths?: string[];
+  /** Files skipped by the repo's ignore rules. Count is null when only the rules are known. */
+  ignored?: {count: number | null; latestPushOnly?: boolean};
 }
 
 export interface AIAnalysisResult {
