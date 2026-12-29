@@ -1,4 +1,5 @@
 import {App} from "@octokit/app";
+import {isLowRisk, readingRank} from "./fileRisk";
 import {sortBySeverity, countBySeverity} from "./scorer";
 import {blocksMerge, type BlockLevel} from "./repoSettings";
 import {
@@ -308,20 +309,50 @@ function unreadCount(coverage?: ScanCoverage): number {
   return coverage.unreadPaths?.length ?? Math.max(0, coverage.filesTotal - coverage.filesScanned);
 }
 
+/** A PR that only lost its docs is just a large one; unread code makes the scan partial. */
+function partialLabel(coverage: ScanCoverage): string {
+  const paths = coverage.unreadPaths;
+  return paths?.length && paths.every(isLowRisk) ? "Large PR" : "Large PR, partly scanned";
+}
+
+/** What a large PR had no room for. Files the team ignores are never part of this. */
 function describeUnread(coverage: ScanCoverage): string {
-  const n = unreadCount(coverage);
-  const shown = (coverage.unreadPaths ?? []).slice(0, 10).map(codeSpan);
+  const paths = coverage.unreadPaths ?? [];
+  const code = paths.filter((p) => !isLowRisk(p)).sort((a, b) => readingRank(a) - readingRank(b));
+  const extras = paths.length - code.length;
+  const n = unreadCount(coverage) - extras;
+  const extrasText = `${extras} document, style or image file${extras !== 1 ? "s were" : " was"}`;
+  if (n === 0) return `This PR is too large for one scan, so ${extrasText} left out to make room for code.`;
+
+  const shown = code.slice(0, 10).map(codeSpan);
   const more = n - shown.length;
   const list = shown.length ? `: ${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : "";
-  return `${n} changed file${n !== 1 ? "s" : ""} in this PR ${n !== 1 ? "were" : "was"} not fully read, because the PR is too large for one scan${list}.`;
+  const unread = `This PR is too large for one scan, so ${n} code or config file${n !== 1 ? "s" : ""} didn't fit and ${n !== 1 ? "were" : "was"} not fully read${list}.`;
+  return extras ? `${unread} Another ${extrasText} left out to make room for code.` : unread;
+}
+
+function describeIgnored(coverage?: ScanCoverage): string {
+  if (!coverage?.ignored) return "";
+  const {count, latestPushOnly} = coverage.ignored;
+  if (count === null) {
+    return "Files that match this repo's ignore rules are skipped. They are only checked for leaked secrets.";
+  }
+  const one = count === 1;
+  return (
+    `${count} changed file${one ? "" : "s"}${latestPushOnly ? " in the latest push" : ""} ${one ? "was" : "were"} skipped ` +
+    `because ${one ? "it matches" : "they match"} this repo's ignore rules. ` +
+    `${one ? "It was" : "They were"} only checked for leaked secrets.`
+  );
 }
 
 function formatCoverageNote(coverage?: ScanCoverage): string {
+  const ignored = describeIgnored(coverage);
+  const rules = ignored ? `> **Ignore rules** — ${ignored}\n\n` : "";
   if (coverage && unreadCount(coverage) > 0) {
-    return `> ⚠️ **Partial scan** — ${describeUnread(coverage)} Docs and style files are dropped first. Smaller PRs are read in full.\n\n`;
+    return `${rules}> ⚠️ **${partialLabel(coverage)}** — ${describeUnread(coverage)} Sign-in, payment and server code is read first. Smaller PRs are read in full.\n\n`;
   }
-  if (!coverage?.truncated) return "";
-  return `> ⚠️ Large PR — surrounding context lines were reduced to fit the diff size budget. All ${coverage.filesTotal} changed files were scanned.\n\n`;
+  if (!coverage?.truncated) return rules;
+  return `${rules}> ⚠️ Large PR — surrounding context lines were reduced to fit the diff size budget. All ${coverage.filesTotal} ${ignored ? "other " : ""}changed files were scanned.\n\n`;
 }
 
 function formatIssue(issue: Finding): string {
@@ -522,7 +553,7 @@ export async function postCheckRun(
   if (total === 0 && partial) {
     // Neutral still lets the PR merge, but never shows a green tick over code nobody read.
     conclusion = "neutral";
-    title = "Partial scan: no issues in the files read";
+    title = `${partialLabel(coverage!)}: no issues in the files read`;
     summary = `Gitsentry.dev found no security issues in the files it read. ${partial}\n\nSmaller PRs are read in full.`;
   } else if (total === 0) {
     conclusion = "success";
@@ -551,8 +582,11 @@ export async function postCheckRun(
       "To dismiss a false positive, visit your [Gitsentry dashboard](" +
       PRODUCT_URL +
       "/dashboard).";
-    if (partial) summary += `\n\n**Partial scan:** ${partial}`;
+    if (partial) summary += `\n\n**${partialLabel(coverage!)}:** ${partial}`;
   }
+
+  const ignored = describeIgnored(coverage);
+  if (ignored) summary += `\n\n**Ignore rules:** ${ignored}`;
 
   await finishCheckRun({octokit, owner, repo}, headSha, conclusion, {title, summary});
 }

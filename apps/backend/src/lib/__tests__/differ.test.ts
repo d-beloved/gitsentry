@@ -254,6 +254,28 @@ describe("large PRs", () => {
     expect(unreadPaths).toEqual(["src/a.ts"]);
   });
 
+  it("reads sign-in and payment files before the rest, wherever they are in the diff", () => {
+    const body = Array.from({length: 20}, () => "x".repeat(80));
+    const paths = [
+      "a/auth.test.ts", "app/Button.tsx", "app/admin/page.tsx", "app/authors.ts", "lib/db.ts", "lib/requireAuth.ts", "lib/paddle.ts",
+    ];
+    const diff = paths.map((p) => fileDiff(p, body)).join("");
+    const read = (n: number) => extractScannerInput(diff, n * 2_000).readPaths;
+    expect(read(2)).toEqual(["lib/requireAuth.ts", "lib/paddle.ts"]);
+    expect(read(3)).toContain("lib/db.ts");
+    expect(read(4)).toContain("app/admin/page.tsx");
+    expect(read(6)).not.toContain("a/auth.test.ts");
+    expect(extractScannablePaths(fitJobDiff(diff, 4_000).diff)).toEqual(["lib/requireAuth.ts", "lib/paddle.ts"]);
+  });
+
+  it("gives up lock files before any code or docs", () => {
+    const line = ["x".repeat(500)];
+    const diff = fileDiff("yarn.lock", line) + fileDiff("README.md", line) + fileDiff("src/a.ts", line);
+    const {diff: kept, omittedPaths} = fitJobDiff(diff, 1_400);
+    expect(kept).not.toContain("yarn.lock");
+    expect(omittedPaths).toEqual([]);
+  });
+
   it("keeps whole files in the job and reports the rest as unread", () => {
     const {diff, omittedPaths} = fitJobDiff(files.join(""), 100_000);
     expect(diff.length).toBeLessThanOrEqual(100_000);

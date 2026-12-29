@@ -162,11 +162,12 @@ describe("POST /api/sweep — what it reads", () => {
     (getSweepDiff as jest.Mock).mockResolvedValue(change("docs/a.md", "hello") + change("src/a.ts", "run();"));
     (analyzeSecuritySweep as jest.Mock).mockResolvedValue({issues: [], summary: "ok", paths_read: ["src/a.ts"]});
 
-    await sweep();
+    const res = await sweep();
 
     const diff = (analyzeSecuritySweep as jest.Mock).mock.calls[0][0];
     expect(diff).toContain("src/a.ts");
     expect(diff).not.toContain("docs/a.md");
+    expect(await res.json()).toMatchObject({ignoredFiles: 1});
   });
 
   it("refunds the sweep when only ignored files changed", async () => {

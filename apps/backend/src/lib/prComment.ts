@@ -7,7 +7,7 @@ import {
   getUnreadPaths,
   type PRCommentTarget,
 } from "../db/queries";
-import {withoutIgnored} from "./repoSettings";
+import {isIgnoredPath, withoutIgnored, type RepoScanSettings} from "./repoSettings";
 import type {Finding, ScanCoverage} from "../../../../packages/scanner-contract/types";
 
 function refLabel(ref: {trigger_type: string; trigger_ref: string}): string {
@@ -29,9 +29,29 @@ export async function trackedElsewhere(findings: Finding[], prNumber: number): P
 }
 
 /** Coverage as it stands for the whole PR: this scan's, plus files still unread from earlier pushes. */
-export function prCoverage(unreadPaths: string[], scan?: ScanCoverage): ScanCoverage | undefined {
-  if (!unreadPaths.length) return scan && {...scan, unreadPaths};
-  return {filesTotal: unreadPaths.length, filesScanned: 0, ...scan, truncated: true, unreadPaths};
+export function prCoverage(
+  unreadPaths: string[],
+  scan?: ScanCoverage,
+  ignored?: ScanCoverage["ignored"],
+): ScanCoverage | undefined {
+  if (!unreadPaths.length && !scan && !ignored) return undefined;
+  const base = {filesTotal: unreadPaths.length, filesScanned: 0, truncated: false, ...scan, unreadPaths, ignored};
+  return unreadPaths.length ? {...base, truncated: true} : base;
+}
+
+/** Files left unread by earlier pushes, minus any the team has since chosen to ignore. */
+export function stillUnread(settings: RepoScanSettings, paths: string[]): string[] {
+  return paths.filter((p) => !isIgnoredPath(settings, p));
+}
+
+/** What to say about ignore rules. A push with no ignored files says nothing of the rest of the PR. */
+export function ignoredNote(
+  settings: RepoScanSettings,
+  count = 0,
+  latestPushOnly = true,
+): ScanCoverage["ignored"] {
+  if (count) return {count, latestPushOnly};
+  return latestPushOnly && settings.ignoredPaths.length ? {count: null} : undefined;
 }
 
 export const REFRESH_SUMMARY = "Updated after findings were resolved or dismissed on the dashboard.";
@@ -47,7 +67,7 @@ export async function refreshPRComment(target: PRCommentTarget): Promise<boolean
   const settings = await getScanSettings({id: target.repoId});
   const open = withoutIgnored(settings, await getOpenPRFindings(target.repoId, target.prNumber));
   const trackedIn = await trackedElsewhere(open, target.prNumber);
-  const unread = await getUnreadPaths(target.repoId, target.prNumber);
+  const unread = stillUnread(settings, await getUnreadPaths(target.repoId, target.prNumber));
 
   await postPRReview(
     target.repoFullName,
@@ -58,7 +78,7 @@ export async function refreshPRComment(target: PRCommentTarget): Promise<boolean
     current.scanId,
     target.installationId,
     current.commentId,
-    prCoverage(unread),
+    prCoverage(unread, undefined, ignoredNote(settings)),
     trackedIn,
   );
   return true;
